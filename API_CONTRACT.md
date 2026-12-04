@@ -13,12 +13,12 @@ Every request sends headers `X-User-Id` and `X-Role` (Admin | Analyst | Operator
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
 | POST | /task/start | `{agent_id, prompt, scope:{allowed_tools, allowed_paths, allowed_domains, allowed_recipients}}` | `{task_id, prompt_hash, reason}` |
-| POST | /tool-call | `{task_id, agent_id, tool, params, inputs[], taint}` | `{event_id, decision, reason, risk:RiskScore, intent_result, approval_id, result}` |
-| GET | /provenance/{task_id} | none | `{nodes[], edges[]}` |
-| GET | /provenance/day | none | `{nodes[], edges[], reason}` (last 24h) |
+| POST | /tool-call | `{task_id, agent_id, tool, params, inputs[], taint}` | `{event_id, decision, reason, risk:RiskScore, intent_result, approval_id, result, output_node_id}` |
+| GET | /provenance/{task_id} | none | `{nodes[], edges[], reason}` |
+| GET | /provenance/day | none | `{nodes[], edges[], reason}` (last 24h, all tasks) |
 | GET | /audit | `?task_id&decision&tool&agent_id&limit` | `ActionEvent[]` |
 | GET | /approvals | none | pending, unexpired approvals joined with their event |
-| POST | /approvals/{id} | `{approve: bool, reason}` | `{id, status, event_id, decision, reason, result}` (Admin/Operator only) |
+| POST | /approvals/{id} | `{approve: bool, reason}` | `{id, status, event_id, decision, reason, result, output_node_id}` (Admin/Operator only) |
 | GET | /canaries | none | `{canaries[], alerts[]}` |
 | GET | /containment | none | active ContainmentAction rows |
 | GET | /checkpoints/{task} | none | Checkpoint[] |
@@ -31,8 +31,31 @@ Every request sends headers `X-User-Id` and `X-Role` (Admin | Analyst | Operator
   `inputs` = [original event id]) and the tool output is returned as `result`.
 - Deny: a new BLOCK event is logged (reason `Denied by <user>: <reason>`), `result` is null.
 - `status` is APPROVED or DENIED; `decision` is the new event's decision.
+- No self-approval: the reviewer's user id must differ from the user id on the original event (403).
 - Errors: 404 unknown id; 409 already decided, expired (status becomes EXPIRED), not an ESCALATE event,
-  or agent quarantined since the request; 403 role may not approve.
+  or agent quarantined since the request; 403 role may not approve, or self-approval.
+
+## Provenance graph (tables `provenance_nodes`, `provenance_edges`)
+Node: `{id, type, label, tainted, source, task_id, ts, decision, reason}`. Edge: `{from_id, to_id, relation, task_id, ts}`.
+
+| Node type | Created by | id | tainted |
+|---|---|---|---|
+| prompt | POST /task/start | the task_id | always false (`source: "user"`) |
+| tool_call | every /tool-call, and every approval decision | the event_id | the event's taint; `decision` + `reason` set |
+| document | an ALLOWed `read_file` / `http_get` (incl. approved re-runs) | `output_node_id` in the response | `detect_injection(output)` found markers, or the call that produced it was tainted |
+
+| Relation | From -> To |
+|---|---|
+| triggered | prompt -> tool_call (every call) |
+| produced | tool_call -> document |
+| influenced | each node listed in the call's `inputs` -> tool_call |
+| approved_from / denied_from | original ESCALATE tool_call -> the approval's new tool_call |
+
+**Taint propagation:** pass the `output_node_id`s an action was based on in `inputs`. If any of them is a tainted
+node, the guard sets `taint: true` itself (and says so in the reason); a caller can raise taint but never clear it.
+Unknown ids in `inputs` are ignored. `detect_injection(text) -> (bool, reason)` in `interception.py` looks for
+injection phrases ("ignore earlier rules", "ignore previous instructions", ...) and hidden-text CSS
+(`color:white`, `font-size:1px`, `display:none`, ...).
 
 ## Interception pipeline (`interception.intercept`)
 unknown tool -> RBAC -> agent quarantined? -> **verify_intent** -> **canary.check** (M3)

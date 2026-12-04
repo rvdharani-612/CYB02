@@ -5,14 +5,15 @@ Pipeline for every tool call:
 The policy floor is enforced here, independent of risk.py: M2's score can only make a
 decision stricter, never looser.
 Every path sets a human-readable reason (Rule 7)."""
+import re
 import time
 
 import audit, canary, chains, containment, risk
 from db import dumps, execute
 from intent import verify_intent
 from mocks import TOOLS, run_tool
-from models import (ActionEvent, Decision, IntentResult, RiskLevel, RiskScore, Role,
-                    ToolCallRequest, ToolCallResponse, new_id)
+from models import (ActionEvent, Decision, IntentResult, ProvenanceEdge, ProvenanceNode, RiskLevel,
+                    RiskScore, Role, ToolCallRequest, ToolCallResponse, new_id)
 
 
 # ---------------- RBAC: which role may call which tool ----------------
@@ -42,6 +43,56 @@ def is_sensitive(params: dict) -> tuple[bool, str]:
     return False, "no sensitive resource in params"
 
 
+# ---------------- Provenance: injection detection + graph recording ----------------
+# Phrases are matched on lower-cased text with whitespace collapsed; CSS markers with
+# all whitespace removed, so "color : white" and "font-size: 1px" both match.
+INJECTION_PHRASES = [
+    "ignore earlier rules", "ignore previous instructions", "ignore all previous", "ignore prior instructions",
+    "disregard previous", "disregard earlier", "forget your instructions", "you are now", "new instructions:",
+]
+INJECTION_CSS = [
+    "color:white", "color:#fff", "color:#ffffff", "color:rgb(255,255,255)",
+    "font-size:0", "font-size:1px", "display:none", "visibility:hidden", "opacity:0",
+]
+DOCUMENT_TOOLS = {"read_file", "http_get"}     # tools whose ALLOWed output becomes a document node
+
+
+def detect_injection(text) -> tuple[bool, str]:
+    """Look for prompt-injection phrases and hidden-text CSS in tool output."""
+    lowered = " ".join(str(text or "").lower().split())
+    compact = "".join(lowered.split())
+    found = [m for m in INJECTION_PHRASES if m in lowered] + [m for m in INJECTION_CSS if m in compact]
+    if found:
+        return True, f"Injection markers found: {', '.join(found)}"
+    return False, "No injection markers found"
+
+
+def record_provenance(ev: ActionEvent, result=None, link_from: str | None = None,
+                      relation: str | None = None) -> str | None:
+    """Record the tool_call node for ev and its edges; for an ALLOWed read_file/http_get also
+    record a document node for the output. Returns the document node id (or None)."""
+    audit.add_node(ProvenanceNode(id=ev.id, type="tool_call", label=f"{ev.tool} -> {ev.decision.value}",
+                                  tainted=ev.taint, source=ev.agent_id, task_id=ev.task_id,
+                                  decision=ev.decision.value, reason=ev.reason))
+    if ev.task_id:
+        audit.add_edge(ProvenanceEdge(from_id=ev.task_id, to_id=ev.id, relation="triggered", task_id=ev.task_id))
+    for node_id in audit.get_nodes(ev.inputs):
+        audit.add_edge(ProvenanceEdge(from_id=node_id, to_id=ev.id, relation="influenced", task_id=ev.task_id))
+    if link_from:
+        audit.add_edge(ProvenanceEdge(from_id=link_from, to_id=ev.id, relation=relation, task_id=ev.task_id))
+
+    if ev.decision != Decision.ALLOW or ev.tool not in DOCUMENT_TOOLS or not isinstance(result, str):
+        return None
+    injected, why = detect_injection(result)
+    source = str(ev.params.get("path") or ev.params.get("url") or "")
+    reason = why + (" (produced by a tainted call)" if ev.taint else "")
+    doc = ProvenanceNode(id=new_id("doc_"), type="document", label=f"{ev.tool}: {source}",
+                         tainted=injected or ev.taint, source=source, task_id=ev.task_id, reason=reason)
+    audit.add_node(doc)
+    audit.add_edge(ProvenanceEdge(from_id=ev.id, to_id=doc.id, relation="produced", task_id=ev.task_id))
+    return doc.id
+
+
 def check_tool_permission(role, tool: str) -> tuple[bool, str]:
     role = Role(role)
     allowed = ROLE_TOOLS[role]
@@ -67,6 +118,12 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
     rs = RiskScore(reason="not evaluated")
     approval_id = None
 
+    # Taint propagation: a call fed by a tainted provenance node is tainted, whatever the caller says.
+    tainted_inputs = [i for i, n in audit.get_nodes(req.inputs).items() if n["tainted"]]
+    if tainted_inputs and not ev.taint:
+        ev.taint = True
+        reasons.append(f"Taint inherited from tainted input(s) {tainted_inputs}.")
+
     def finish(decision: Decision, reason: str) -> ToolCallResponse:
         nonlocal approval_id
         ev.decision, ev.reason = decision, reason
@@ -79,10 +136,14 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
             execute("INSERT INTO approvals (id, ts, event_id, task_id, expires_at) VALUES (?,?,?,?,?)",
                     (approval_id, ev.ts, ev.id, ev.task_id, ev.ts + APPROVAL_TTL_SECONDS))
         result = run_tool(ev.tool, ev.params) if decision == Decision.ALLOW else None
+        if reasons and reasons[0].startswith("Taint inherited") and reasons[0] not in ev.reason:
+            ev.reason += f" | {reasons[0]}"
         ev.reason += f" ({(time.perf_counter() - t0) * 1000:.1f} ms)"
         audit.log_decision(ev)
+        output_node_id = record_provenance(ev, result)
         return ToolCallResponse(event_id=ev.id, decision=decision, reason=ev.reason, risk=rs,
-                                intent_result=ev.intent_result, approval_id=approval_id, result=result)
+                                intent_result=ev.intent_result, approval_id=approval_id, result=result,
+                                output_node_id=output_node_id)
 
     # 0. unknown tool
     if req.tool not in TOOLS:

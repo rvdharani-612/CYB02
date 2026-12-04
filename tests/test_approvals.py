@@ -37,7 +37,10 @@ def test_approve_runs_tool_and_logs_new_allow_event(client, escalated):
     new = evs[body["event_id"]]
     assert new["decision"] == "ALLOW" and new["tool"] == "http_get"
     assert new["params"] == {"url": "https://example.com/page"}
-    assert new["inputs"] == [escalated["event_id"]]                       # provenance link
+    assert new["inputs"] == []                                            # same inputs as the original call
+    edges = client.get(f"/provenance/{escalated['task_id']}", headers=headers("Auditor")).json()["edges"]
+    assert {"from_id": escalated["event_id"], "to_id": body["event_id"], "relation": "approved_from"} in \
+        [{k: e[k] for k in ("from_id", "to_id", "relation")} for e in edges]
     assert new["reason"].startswith("Approved by reviewer-1: checked the page")
 
 
@@ -93,6 +96,16 @@ def test_approval_decided_only_once(client, escalated, first, second):
     assert r.status_code == 409 and "already decided" in r.json()["detail"]
     # exactly one follow-up event was logged
     assert len(events_for(client, escalated["task_id"])) == 2
+
+
+def test_self_approval_forbidden(client, start_task, tool_call):
+    import mocks
+    r = tool_call(start_task(), "send_email", {"to": "outside@partner.org"})   # requested by test-user
+    resp = decide(client, r["approval_id"], True, user="test-user")
+    assert resp.status_code == 403 and "their own approval" in resp.json()["detail"]
+    assert mocks.OUTBOX == []
+    # still pending, so a different reviewer can decide it
+    assert decide(client, r["approval_id"], True, user="reviewer-2").status_code == 200
 
 
 def test_unknown_approval_404(client):
