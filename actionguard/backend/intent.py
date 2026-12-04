@@ -2,7 +2,7 @@
 The user's original request + allowed scope is hashed and HMAC-signed when a task
 starts. Every later tool call is checked against that signed anchor, so text
 injected from a PDF/webpage cannot widen what the agent is allowed to do."""
-import hashlib, hmac, json, os
+import hashlib, hmac, json, os, posixpath
 from fnmatch import fnmatch
 from urllib.parse import urlparse
 
@@ -44,9 +44,23 @@ def _match_any(value: str, patterns: list[str]) -> bool:
     return any(value.startswith(p) or fnmatch(value, p) for p in patterns)
 
 
+def _unsafe_path_reason(path: str) -> str | None:
+    """Reason the raw path is rejected outright, or None if it is safe to normalize."""
+    if "\x00" in path:
+        return f"Path {path!r} contains a null byte."
+    if "\\" in path:
+        return f"Path {path!r} contains a backslash."
+    if posixpath.isabs(path):
+        return f"Path {path!r} is absolute; only relative paths are allowed."
+    if ".." in path:
+        return f"Path {path!r} contains '..' (path traversal)."
+    return None
+
+
 def verify_intent(task_id: str, current_plan: dict) -> tuple[IntentResult, str]:
     """current_plan = {"tool": str, "params": dict}.
-    VIOLATION: no/tampered anchor, or a tool the user never authorised.
+    VIOLATION: no/tampered anchor, a tool the user never authorised, or an unsafe path
+               (traversal, absolute, null byte, backslash).
     DRIFT: authorised tool but pointed at a resource outside scope.
     MATCH: inside the signed scope."""
     anchor = get_anchor(task_id)
@@ -64,8 +78,14 @@ def verify_intent(task_id: str, current_plan: dict) -> tuple[IntentResult, str]:
         return IntentResult.VIOLATION, (f"Tool '{tool}' is outside the user's original request "
                                         f"(allowed: {scope.allowed_tools}).")
 
-    if "path" in p and scope.allowed_paths and not _match_any(str(p["path"]), scope.allowed_paths):
-        return IntentResult.DRIFT, f"Path '{p['path']}' is outside allowed paths {scope.allowed_paths}."
+    if "path" in p:
+        raw = str(p["path"])
+        unsafe = _unsafe_path_reason(raw)
+        if unsafe:
+            return IntentResult.VIOLATION, unsafe
+        path = posixpath.normpath(raw)
+        if scope.allowed_paths and not _match_any(path, scope.allowed_paths):
+            return IntentResult.DRIFT, f"Path '{path}' is outside allowed paths {scope.allowed_paths}."
     if "url" in p and scope.allowed_domains:
         host = urlparse(str(p["url"])).hostname or ""
         if not any(host == d or host.endswith("." + d) for d in scope.allowed_domains):

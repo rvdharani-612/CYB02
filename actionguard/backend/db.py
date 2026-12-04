@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS canaries (
 );
 CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY, ts REAL, event_id TEXT, task_id TEXT,
-    status TEXT DEFAULT 'PENDING', reviewer TEXT, reason TEXT, decided_ts REAL
+    status TEXT DEFAULT 'PENDING', reviewer TEXT, reason TEXT, decided_ts REAL,
+    expires_at REAL
 );
 CREATE TABLE IF NOT EXISTS intent_anchors (
     task_id TEXT PRIMARY KEY, ts REAL, agent_id TEXT, user_id TEXT,
@@ -48,9 +49,17 @@ def get_conn():
         conn.close()
 
 
+# Columns added after a table was first created: (table, column, type).
+# CREATE TABLE IF NOT EXISTS won't add them to an existing database file.
+MIGRATIONS = [("approvals", "expires_at", "REAL")]
+
+
 def init_db() -> str:
     with get_conn() as c:
         c.executescript(SCHEMA)
+        for table, col, typ in MIGRATIONS:
+            if col not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
     return f"Database ready at {os.path.abspath(DB_PATH)}"
 
 
@@ -59,9 +68,10 @@ def rows(sql: str, args: tuple = ()) -> list[dict]:
         return [dict(r) for r in c.execute(sql, args).fetchall()]
 
 
-def execute(sql: str, args: tuple = ()) -> None:
+def execute(sql: str, args: tuple = ()) -> int:
+    """Run one write statement; returns the number of rows changed."""
     with get_conn() as c:
-        c.execute(sql, args)
+        return c.execute(sql, args).rowcount
 
 
 def dumps(v) -> str:

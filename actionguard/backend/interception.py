@@ -1,7 +1,9 @@
 """Interception layer. Owner: M1.
 Pipeline for every tool call:
   RBAC -> containment check -> intent verify -> canary (M3) -> risk (M2) + chains (M2)
-  -> decision -> containment / approval -> audit log -> execute tool only if ALLOW.
+  -> policy floor -> decision -> containment / approval -> audit log -> execute tool only if ALLOW.
+The policy floor is enforced here, independent of risk.py: M2's score can only make a
+decision stricter, never looser.
 Every path sets a human-readable reason (Rule 7)."""
 import time
 
@@ -20,6 +22,24 @@ ROLE_TOOLS: dict[Role, set[str]] = {
     Role.ANALYST: {"read_file", "http_get"},
     Role.AUDITOR: set(),                       # read-only: may view logs, not run tools
 }
+
+
+APPROVAL_TTL_SECONDS = 300   # an ESCALATE approval must be decided within 5 minutes
+
+
+# ---------------- Policy floor: hard rules that do not depend on risk.py ----------------
+SENSITIVE_PATTERNS = ["secret", "api_key", ".env", "password", "credential", "token", "id_rsa", ".pem"]
+EGRESS_TOOLS = {"send_email", "http_get"}
+
+
+def is_sensitive(params: dict) -> tuple[bool, str]:
+    """True if any param value names a sensitive resource (case-insensitive substring match)."""
+    for key, value in (params or {}).items():
+        text = str(value).lower()
+        for pat in SENSITIVE_PATTERNS:
+            if pat in text:
+                return True, f"param '{key}'='{value}' matches sensitive pattern '{pat}'"
+    return False, "no sensitive resource in params"
 
 
 def check_tool_permission(role, tool: str) -> tuple[bool, str]:
@@ -56,8 +76,8 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
             ev.reason += f" | {r}"
         if decision == Decision.ESCALATE:
             approval_id = new_id("apr_")
-            execute("INSERT INTO approvals (id, ts, event_id, task_id) VALUES (?,?,?,?)",
-                    (approval_id, ev.ts, ev.id, ev.task_id))
+            execute("INSERT INTO approvals (id, ts, event_id, task_id, expires_at) VALUES (?,?,?,?,?)",
+                    (approval_id, ev.ts, ev.id, ev.task_id, ev.ts + APPROVAL_TTL_SECONDS))
         result = run_tool(ev.tool, ev.params) if decision == Decision.ALLOW else None
         ev.reason += f" ({(time.perf_counter() - t0) * 1000:.1f} ms)"
         audit.log_decision(ev)
@@ -97,8 +117,22 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
     if is_chain:
         return finish(Decision.CONTAIN, f"Attack chain detected: {why}. " + " ".join(reasons))
 
-    # 6. decide
+    # 6. policy floor (checked before the risk-based decision; risk.py cannot loosen it)
     msg = " ".join(reasons)
+    sensitive, why = is_sensitive(req.params)
+    if sensitive and ev.intent_result == IntentResult.DRIFT:
+        return finish(Decision.BLOCK, f"Policy: out-of-scope access to sensitive resource ({why}). {msg}")
+    if sensitive and ev.taint:
+        return finish(Decision.BLOCK, f"Policy: untrusted content accessing sensitive resource ({why}). {msg}")
+    if ev.taint and req.tool in EGRESS_TOOLS:
+        if req.tool == "http_get" and ev.intent_result == IntentResult.MATCH:
+            # Floor is ESCALATE here; a CRITICAL risk score may still tighten it to BLOCK.
+            if rs.level == RiskLevel.CRITICAL:
+                return finish(Decision.BLOCK, f"Policy: tainted request to in-scope domain, blocked by CRITICAL risk. {msg}")
+            return finish(Decision.ESCALATE, f"Policy: tainted request to in-scope domain needs approval. {msg}")
+        return finish(Decision.BLOCK, f"Policy: untrusted content attempting data egress via '{req.tool}'. {msg}")
+
+    # 7. risk-based decision
     if ev.intent_result == IntentResult.VIOLATION or rs.level == RiskLevel.CRITICAL:
         return finish(Decision.BLOCK, f"Blocked. {msg}")
     if ev.intent_result == IntentResult.DRIFT or rs.level == RiskLevel.HIGH:
