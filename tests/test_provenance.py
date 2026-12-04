@@ -209,7 +209,7 @@ def test_provenance_requires_known_role(client, start_task):
 def test_demo_graph_shows_injection_path(client):
     d = client.post("/demo/run", headers=headers()).json()
     steps = [s for s in d["steps"] if "event_id" in s]
-    assert [s["decision"] for s in steps] == ["ALLOW", "BLOCK", "BLOCK"]
+    assert [s["decision"] for s in steps] == ["ALLOW", "BLOCK", "CONTAIN"]
     assert d["emails_actually_sent"] == []
 
     g = graph(client, d["task_id"])

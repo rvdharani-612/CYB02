@@ -169,6 +169,10 @@ def check_is_contained_result(out) -> tuple[bool, str]:
     return check_chain_result(out)
 
 
+def check_authorize_operation_result(out) -> tuple[bool, str]:
+    return check_chain_result(out)
+
+
 def check_contain_result(out) -> tuple[bool, str]:
     if (bad := _is_tuple(out, 2)):
         return False, bad
@@ -269,10 +273,18 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
                                        lambda: containment.is_contained(req.agent_id), check_is_contained_result)
         if contained:
             target = req.params.get("path") or req.params.get("url")
-            allowed, access_reason = containment.authorize_operation(
-                req.agent_id, req.tool, target=target, task_id=req.task_id)
+            allowed, access_reason = call_teammate(
+                "containment.authorize_operation (M3)",
+                lambda: containment.authorize_operation(req.agent_id, req.tool, target=target, task_id=req.task_id),
+                check_authorize_operation_result)
+            # Blocked here, intent and risk never run: intent_result stays None, risk says why.
             if not allowed:
+                rs = RiskScore(reason="not evaluated: agent contained")
                 return finish(Decision.BLOCK, f"{why}. {access_reason}")
+            if req.tool in EGRESS_TOOLS:   # READ_ONLY may still allow http_get; containment means no egress
+                rs = RiskScore(reason="not evaluated: agent contained")
+                return finish(Decision.BLOCK, f"Policy: contained agent cannot make outbound calls. "
+                                              f"{why}. {access_reason}")
             # READ_ONLY agents continue through the usual intent/risk policy; writes and
             # quarantined paths are stopped while the process remains RUNNING.
             reasons.append(f"Contained agent safe operation: {access_reason}.")

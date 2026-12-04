@@ -35,7 +35,9 @@ An unknown role gets 403.
                               ▼
    unknown tool? ──────────────────────────────────────────────▶ BLOCK
    RBAC: role may call tool? ─────────────── no ──────────────▶ BLOCK
-   containment.is_contained (M3) ─────────── yes ─────────────▶ BLOCK
+   containment.is_contained (M3) ── yes ─▶ authorize_operation (M3): write/send or quarantined path ▶ BLOCK
+                                    allowed but tool is http_get / send_email (egress) ─────────────▶ BLOCK
+                                    otherwise (safe read): READ_ONLY agent continues below
    verify_intent: signed anchor vs tool/path/url/recipient ──▶ MATCH | DRIFT | VIOLATION
    canary.check (M3) ─────────────────────── hit ─────────────▶ CONTAIN ─▶ containment.contain (M3)
    risk.score (M2) + chains.detect_chain (M2) ─ chain ────────▶ CONTAIN ─▶ containment.contain (M3)
@@ -54,7 +56,7 @@ An unknown role gets 403.
 |---|---|---|---|
 | GET | /health | none | `{status, reason}` (no role needed) |
 | POST | /task/start | `{agent_id, prompt, scope:{allowed_tools, allowed_paths, allowed_domains, allowed_recipients}}` | `{task_id, prompt_hash, reason}` |
-| POST | /tool-call | `{task_id, agent_id, tool, params, inputs[], taint}` | `{event_id, decision, reason, risk:RiskScore, intent_result, approval_id, result, output_node_id}` |
+| POST | /tool-call | `{task_id, agent_id, tool, params, inputs[], taint}` | `{event_id, decision, reason, risk:RiskScore, intent_result, approval_id, result, output_node_id}`; `intent_result` is `null` when the call was stopped before the intent check (unknown tool, RBAC, contained agent); a contained-agent BLOCK has risk reason `not evaluated: agent contained` |
 | GET | /provenance/{task_id} | none | `{nodes[], edges[], reason}` |
 | GET | /provenance/day | none | `{nodes[], edges[], reason}` (last 24h, all tasks) |
 | GET | /audit | `?task_id&decision&tool&agent_id&limit` | `ActionEvent[]` |
@@ -65,7 +67,7 @@ An unknown role gets 403.
 | GET | /checkpoints/{task} | none | Checkpoint[] |
 | POST | /recover/{task} | none | `{task_id, decision:"RECOVER", state, reason}` (Admin only) |
 | GET | /stats | none | `{total_events, by_decision{}, by_risk_level{}, by_intent_result{}, tainted, pending_approvals, latency_ms:{avg, p95, samples}, reason}` (any viewer role) |
-| POST | /demo/run | none | `{task_id, summary, steps[], emails_actually_sent[], reason}`; each guard step is a /tool-call response plus `tool`, `params` |
+| POST | /demo/run | none | `{task_id, agent_id, summary, steps[], emails_actually_sent[], reason}`; each run uses a fresh `agent-demo-<id>` agent, so containment from one run never affects the next; each guard step is a /tool-call response plus `tool`, `params` |
 | GET | /ui | none | M4's `actionguard/frontend` (static files, `index.html` at `/ui`); no role needed |
 
 ## Approvals (ESCALATE flow)
@@ -103,7 +105,7 @@ injection phrases ("ignore earlier rules", "ignore previous instructions", ...) 
 (`color:white`, `font-size:1px`, `display:none`, ...).
 
 ## Interception pipeline (`interception.intercept`)
-unknown tool -> RBAC -> agent quarantined? -> **verify_intent** -> **canary.check** (M3)
+unknown tool -> RBAC -> agent contained? (**containment.authorize_operation**, no egress) -> **verify_intent** -> **canary.check** (M3)
 -> **risk.score** + **chains.detect_chain** (M2) -> **policy floor** -> decision -> containment/approval -> audit
 -> run tool only if ALLOW -> **recovery.save_checkpoint** (M2).
 
@@ -113,13 +115,16 @@ unknown tool -> RBAC -> agent quarantined? -> **verify_intent** -> **canary.chec
 - Its return value is checked against the signatures below (`interception.check_*`):
   - `risk.score` must return a `RiskScore` with `score` 0-100 and a non-empty `reason`.
   - `canary.check` must return a 3-tuple `(bool, str | None, str)`; `canary_id` is required when `hit` is true.
-  - `chains.detect_chain` and `containment.is_contained` must return a 2-tuple `(bool, str)`.
+  - `chains.detect_chain`, `containment.is_contained` and `containment.authorize_operation` must return a 2-tuple `(bool, str)`.
   - `containment.contain` must return `(ContainmentAction, str)`; `recovery.save_checkpoint` must return `(Checkpoint, str)`.
   - Tuples must be real tuples (not lists), flags real `bool`s, and reasons non-empty strings.
-- **Fail closed:** if `containment.is_contained`, `canary.check`, `risk.score` or `chains.detect_chain` raises,
+- **Fail closed:** if `containment.is_contained`, `containment.authorize_operation`, `canary.check`, `risk.score` or `chains.detect_chain` raises,
   times out or returns the wrong type, the decision is **BLOCK** with risk CRITICAL. The reason names the module,
   e.g. `Fail closed: chains.detect_chain (M2) timed out after 200 ms`.
 - `containment.contain` failing keeps the decision **CONTAIN** (the tool still never runs); the failure is added to the reason.
+- **Contained agents** are READ_ONLY, not stopped: `authorize_operation` decides writes, deletes, sends and quarantined
+  paths. On top of that, the guard blocks every egress tool (`http_get`, `send_email`) for a contained agent, with the
+  reason `Policy: contained agent cannot make outbound calls`, even when `authorize_operation` allows it.
 - After every ALLOW, including an approved re-run, the guard calls
   `recovery.save_checkpoint(task_id, {last_event_id, tool, params})`. A failure there is noted but **never changes the decision**.
 - A module that hangs keeps a pool thread busy until it returns; the guard keeps answering (and blocking) on time.
@@ -153,7 +158,7 @@ M2's risk score can only make a decision stricter, never looser than the policy 
 - **M2 `risk.py`**: `score(event: ActionEvent, context: dict) -> RiskScore`; context = `{intent_result, intent_reason, history}`
 - **M2 `chains.py`**: `detect_chain(task_id, event, history) -> (bool, reason)`
 - **M3 `canary.py`**: `check(event) -> (hit, canary_id, reason)`, `list_canaries() -> list`
-- **M3 `containment.py`**: `contain(event, reason) -> (ContainmentAction, reason)`, `is_contained(agent_id) -> (bool, reason)`, `active_state() -> list`
+- **M3 `containment.py`**: `contain(event, reason) -> (ContainmentAction, reason)`, `is_contained(agent_id) -> (bool, reason)`, `authorize_operation(agent_id, operation, target=None, task_id=None) -> (bool, reason)`, `active_state() -> list`
 - **M2 `recovery.py`**: `save_checkpoint(task_id, state)`, `list_checkpoints(task_id)`, `recover(task_id) -> (state, reason)`
 
 Every function returns a reason string (Rule 7).

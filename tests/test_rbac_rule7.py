@@ -220,7 +220,8 @@ def test_demo_cli_renders_plain(client):
     assert "\033[" not in table
     body = lines[2:]
     assert "read_file docs/client_feedback.pdf" in body[0] and "ALLOW" in body[0]
-    assert "send_email attacker@example.com" in body[3] and "BLOCK" in body[3]
+    assert "send_email attacker@example.com" in body[3] and "CONTAIN" in body[3]
+    assert "Attack chain detected" in body[3]
     for row in body:
         assert len(row.split(" | ")[-1]) <= demo_cli.REASON_WIDTH
 
@@ -230,6 +231,13 @@ def test_demo_cli_renders_plain(client):
     text = demo_cli.render_graph(graph, paint)
     assert text.count("--triggered-->") == 3 and "--produced-->" in text and "--influenced-->" in text
     assert "TAINTED" in text
+
+
+def test_demo_cli_shows_unevaluated_risk_as_dash():
+    import demo_cli
+    step = {"tool": "http_get", "params": {"url": "https://x.com"}, "decision": "BLOCK", "intent_result": None,
+            "risk": {"score": 0, "level": "LOW", "reason": "not evaluated: agent contained"}, "reason": "r"}
+    assert demo_cli.step_rows([step])[0][3:5] == ["-", "-"]
 
 
 def test_demo_cli_reports_unreachable_server(capsys):

@@ -25,6 +25,7 @@ SIGNATURES = {
     ("canary", "list_canaries"): [],
     ("containment", "contain"): ["event", "reason"],
     ("containment", "is_contained"): ["agent_id"],
+    ("containment", "authorize_operation"): ["agent_id", "operation"],
     ("containment", "active_state"): [],
 }
 
@@ -184,6 +185,11 @@ def test_containment_roundtrip(event):
 
     ok(check_is_contained_result(timed(containment.is_contained, "some-other-agent")))
     assert containment.is_contained("some-other-agent")[0] is False
+
+    from interception import check_authorize_operation_result
+    for tool, target in [("read_file", "docs/a.txt"), ("send_email", None), ("http_get", "https://example.com")]:
+        ok(check_authorize_operation_result(timed(lambda: containment.authorize_operation(
+            "agent-contract", tool, target=target, task_id="task_contract"))))
 
     state = timed(containment.active_state)
     assert isinstance(state, list) and state and all(isinstance(s, dict) for s in state)

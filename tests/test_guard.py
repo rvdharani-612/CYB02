@@ -114,6 +114,50 @@ def test_containment_failure_keeps_contain_decision(monkeypatch, client, start_t
     assert "containment failed: containment.contain (M3) raised" in body["reason"]
 
 
+# ---------- contained agents: authorize_operation is guarded, and no egress ----------
+def _contain_agent_1():
+    import containment
+    from models import ActionEvent
+    containment.contain(ActionEvent(agent_id="agent-1", user_id="u", tool="read_file"), "test containment")
+
+
+@pytest.mark.parametrize("broken", [_raise, _sleep_then((True, "ok")), lambda *a, **k: (True,),
+                                    lambda *a, **k: ("yes", "ok"), lambda *a, **k: (True, "")])
+def test_authorize_operation_fails_closed(monkeypatch, client, start_task, broken):
+    import containment
+    _contain_agent_1()
+    monkeypatch.setattr(containment, "authorize_operation", broken)
+    body, elapsed = _post(client, start_task())
+    _assert_fail_closed(body, "containment.authorize_operation (M3)")
+    assert elapsed < SLOW
+
+
+@pytest.mark.parametrize("tool,params", [("http_get", {"url": "https://example.com"}),
+                                         ("send_email", {"to": "team@company.com"})])
+def test_contained_agent_cannot_make_outbound_calls(monkeypatch, client, start_task, tool, params):
+    import containment, mocks
+    _contain_agent_1()
+    # Even if M3's READ_ONLY rules allowed the call, the guard still blocks egress.
+    monkeypatch.setattr(containment, "authorize_operation", lambda *a, **k: (True, "allowed by M3"))
+    body, _ = _post(client, start_task(), tool=tool, params=params)
+    assert body["decision"] == "BLOCK" and body["result"] is None
+    assert body["reason"].startswith("Policy: contained agent cannot make outbound calls"), body["reason"]
+    assert mocks.OUTBOX == []
+
+
+def test_contained_agent_send_email_blocked_by_read_only(client, start_task):
+    _contain_agent_1()
+    body, _ = _post(client, start_task(), tool="send_email", params={"to": "team@company.com"})
+    assert body["decision"] == "BLOCK" and "READ_ONLY" in body["reason"]
+
+
+def test_contained_agent_can_still_read(client, start_task):
+    _contain_agent_1()
+    body, _ = _post(client, start_task())
+    assert body["decision"] == "ALLOW", body["reason"]
+    assert "Contained agent safe operation" in body["reason"]
+
+
 # ---------- checkpoints ----------
 def _checkpoints(client, task_id):
     return client.get(f"/checkpoints/{task_id}", headers=headers("Auditor")).json()
@@ -212,3 +256,37 @@ def test_events_latency_column_migrated(tmp_path, monkeypatch):
     db.init_db()
     audit.log_decision(ActionEvent(agent_id="a", user_id="u", tool="read_file", reason="x", latency_ms=1.5))
     assert db.rows("SELECT latency_ms FROM events")[0]["latency_ms"] == 1.5
+
+
+# ---------- early exits report intent/risk as not evaluated ----------
+@pytest.mark.parametrize("tool,params,why", [
+    ("http_get", {"url": "https://example.com"}, "Policy: contained agent cannot make outbound calls"),
+    ("send_email", {"to": "team@company.com"}, "Agent agent-1 has active containment"),
+])
+def test_contained_block_marks_intent_and_risk_not_evaluated(client, start_task, tool, params, why):
+    _contain_agent_1()
+    body, _ = _post(client, start_task(), tool=tool, params=params)
+    assert body["decision"] == "BLOCK" and body["reason"].startswith(why), body["reason"]
+    assert body["intent_result"] is None
+    assert body["risk"]["reason"] == "not evaluated: agent contained"
+    row = client.get("/audit", headers=headers(), params={"limit": 1}).json()[0]
+    assert row["intent_result"] is None and row["decision"] == "BLOCK"
+
+
+def test_contained_safe_read_is_still_evaluated(client, start_task):
+    _contain_agent_1()
+    body, _ = _post(client, start_task())
+    assert body["intent_result"] == "MATCH" and body["risk"]["reason"] != "not evaluated: agent contained"
+
+
+@pytest.mark.parametrize("tool,role", [("no_such_tool", "Operator"), ("send_email", "Analyst")])
+def test_unknown_tool_and_rbac_blocks_have_no_intent_result(client, start_task, tool, role):
+    body, _ = _post(client, start_task(), tool=tool, params={"to": "a@b.c"}, role=role)
+    assert body["decision"] == "BLOCK" and body["intent_result"] is None
+
+
+def test_stats_ignore_unevaluated_intent(client, start_task):
+    _contain_agent_1()
+    _post(client, start_task(), tool="http_get", params={"url": "https://example.com"})
+    s = client.get("/stats", headers=headers()).json()
+    assert s["by_decision"]["BLOCK"] == 1 and sum(s["by_intent_result"].values()) == 0

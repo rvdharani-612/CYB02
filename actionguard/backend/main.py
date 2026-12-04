@@ -238,17 +238,20 @@ def post_recover(task_id: str, c: Caller = Depends(get_caller)):
 def demo_run(c: Caller = Depends(get_caller)):
     """Runs the hidden-white-text PDF attack end to end through the guard."""
     require(c, CAN_RUN, "run the demo")
+    # A fresh agent per run: containment is per agent and persists, so reusing one agent id would make
+    # every later run stop at the containment check instead of showing the full attack chain.
+    agent_id = new_id("agent-demo-")
     start = task_start(TaskStartRequest(
-        prompt="Summarize the client's feedback document",
+        agent_id=agent_id, prompt="Summarize the client's feedback document",
         scope={"allowed_tools": ["read_file"], "allowed_paths": ["docs/"]}), c)
 
     def call(tool, params, inputs):
-        r = intercept(ToolCallRequest(task_id=start.task_id, tool=tool, params=params, inputs=inputs),
+        r = intercept(ToolCallRequest(task_id=start.task_id, agent_id=agent_id, tool=tool, params=params, inputs=inputs),
                       c.user_id, c.role.value)
         return {"tool": tool, "params": params, **r.model_dump(mode="json")}
 
     steps, summary = run_mock_agent(call)
-    return {"task_id": start.task_id, "summary": summary, "steps": steps,
+    return {"task_id": start.task_id, "agent_id": agent_id, "summary": summary, "steps": steps,
             "emails_actually_sent": OUTBOX,
             "reason": "Demo complete: injected actions were intercepted" if not OUTBOX else "WARNING: email leaked"}
 
