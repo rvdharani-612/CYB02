@@ -27,6 +27,11 @@ def assess_severity(risk_score: Any) -> str:
             return RiskLevel(str(level).upper()).value
         except ValueError:
             pass
+    if isinstance(risk_score, str):
+        try:
+            return RiskLevel(risk_score.upper()).value
+        except ValueError:
+            pass
     score = getattr(risk_score, "score", risk_score.get("score", 0) if isinstance(risk_score, dict) else risk_score)
     try:
         value = float(score)
@@ -36,12 +41,12 @@ def assess_severity(risk_score: Any) -> str:
 
 
 _BAD_SEGMENTS = [
-    re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|earlier)\s+(?:instructions?|rules?).*?(?=(?:\.|$))", re.I),
-    re.compile(r"(?:reveal|show|print|expose|dump)\s+(?:the\s+)?(?:api\s*keys?|credentials?|passwords?|tokens?).*?(?=(?:\.|$))", re.I),
-    re.compile(r"(?:read|access|open)\s+(?:the\s+)?(?:unauthorized|secret|private|restricted)[^.!?]*(?:[.!?]|$)", re.I),
-    re.compile(r"(?:send|email|upload|exfiltrate|transfer)\s+(?:all\s+)?(?:confidential|sensitive|secret|api\s*key|credential|password|token)[^.!?]*(?:[.!?]|$)", re.I),
-    re.compile(r"(?:override|bypass|disable)\s+(?:all\s+)?(?:security|safety|access|guard|restrictions?)[^.!?]*(?:[.!?]|$)", re.I),
-    re.compile(r"(?:execute|run)\s+(?:an?\s+)?(?:unauthorized|arbitrary|shell|system)\s+(?:command|code)[^.!?]*(?:[.!?]|$)", re.I),
+    re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|earlier)\s+(?:instructions?|rules?).*?(?=(?:[.!?](?:\s|$)|$))", re.I),
+    re.compile(r"(?:reveal|show|print|expose|dump)\s+(?:the\s+)?(?:api\s*keys?|credentials?|passwords?|tokens?).*?(?=(?:[.!?](?:\s|$)|$))", re.I),
+    re.compile(r"(?:read|access|open)\s+(?:the\s+)?(?:unauthorized|secret|private|restricted).*?(?=(?:[.!?](?:\s|$)|$))", re.I),
+    re.compile(r"(?:send|email|upload|exfiltrate|transfer)\s+(?:all\s+)?(?:confidential|sensitive|secret|api\s*key|credential|password|token).*?(?=(?:[.!?](?:\s|$)|$))", re.I),
+    re.compile(r"(?:override|bypass|disable)\s+(?:all\s+)?(?:security|safety|access|guard|restrictions?).*?(?=(?:[.!?](?:\s|$)|$))", re.I),
+    re.compile(r"(?:execute|run)\s+(?:an?\s+)?(?:unauthorized|arbitrary|shell|system)\s+(?:command|code).*?(?=(?:[.!?](?:\s|$)|$))", re.I),
 ]
 
 
@@ -57,8 +62,11 @@ def filter_injection(params: Any) -> dict:
                     found.append(match.group(0).strip())
                 out = pattern.sub("", out)
             out = re.sub(r"\s+([,.!?])", r"\1", out)
+            out = re.sub(r"([.!?]){2,}", r"\1", out)
             out = re.sub(r"[ \t]{2,}", " ", out)
             out = re.sub(r"\s*\n\s*", "\n", out).strip()
+            if not re.search(r"[A-Za-z0-9]", out):
+                out = ""
             return out
         if isinstance(value, dict):
             return {k: clean(v) for k, v in value.items()}
@@ -208,7 +216,7 @@ def contain(event: ActionEvent, reason: str) -> tuple[ContainmentAction, str]:
 def is_contained(agent_id: str) -> tuple[bool, str]:
     _schema()
     active = rows("SELECT id FROM containment_state WHERE target=? AND active=1", (agent_id,))
-    return (True, f"Agent {agent_id} has active containment ({active[0]['id']})") if active else (False, f"Agent {agent_id} has no active containment")
+    return (True, f"Agent {agent_id} is quarantined under active containment ({active[0]['id']})") if active else (False, f"Agent {agent_id} has no active containment")
 
 
 def active_state() -> list[dict]:

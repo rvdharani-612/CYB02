@@ -5,6 +5,7 @@ import pytest
 def test_severity_adapter(score, expected):
     import containment
     assert containment.assess_severity(score) == expected
+    assert containment.assess_severity(expected) == expected
 
 
 def test_filter_injection_recursively_preserves_safe_request():
