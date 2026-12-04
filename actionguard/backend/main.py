@@ -1,5 +1,6 @@
 """ActionGuard API. Owner: M1 (integration owner). Run: cd backend && uvicorn main:app --reload"""
 import time
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -36,13 +37,14 @@ def require(caller: Caller, allowed: set, action: str) -> None:
         raise HTTPException(403, f"Role {caller.role.value} may not {action}.")
 
 
-app = FastAPI(title="ActionGuard - Runtime Security Firewall for Autonomous AI Agents")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-
-@app.on_event("startup")
-def _startup():
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     print(init_db())
+    yield
+
+
+app = FastAPI(title="ActionGuard - Runtime Security Firewall for Autonomous AI Agents", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 @app.get("/health")

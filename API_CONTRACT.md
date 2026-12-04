@@ -2,10 +2,11 @@
 
 ## Run
 ```
-pip install fastapi uvicorn pydantic
-cd backend && uvicorn main:app --reload      # docs at http://localhost:8000/docs
+pip install -r requirements.txt               # from the repo root
+cd actionguard/backend && uvicorn main:app --reload      # docs at http://localhost:8000/docs
 curl -X POST localhost:8000/demo/run          # full hidden-text PDF attack demo
 ```
+Any free port works: e.g. `uvicorn main:app --port 8002`, then use `localhost:8002` in the URLs above.
 Every request sends headers `X-User-Id` and `X-Role` (Admin | Analyst | Operator | Auditor).
 
 ## API contract (M1 owns; changes go through M1)
@@ -25,11 +26,20 @@ Every request sends headers `X-User-Id` and `X-Role` (Admin | Analyst | Operator
 
 ## Interception pipeline (`interception.intercept`)
 unknown tool -> RBAC -> agent quarantined? -> **verify_intent** -> **canary.check** (M3)
--> **risk.score** + **chains.detect_chain** (M2) -> decision -> containment/approval -> audit -> run tool only if ALLOW.
+-> **risk.score** + **chains.detect_chain** (M2) -> **policy floor** -> decision -> containment/approval -> audit -> run tool only if ALLOW.
 If a teammate module raises an exception, the guard **fails closed** (risk=CRITICAL / BLOCK).
 
-Decision rules: canary hit or chain -> CONTAIN; intent VIOLATION or risk CRITICAL -> BLOCK;
-DRIFT or HIGH -> ESCALATE (creates approval); else ALLOW.
+Decision rules, in order:
+1. Canary hit or attack chain -> CONTAIN.
+2. **Policy floor** (hard rules in `interception.py`, independent of `risk.py`):
+   - Intent DRIFT + params touch a sensitive resource (`SENSITIVE_PATTERNS`: secret, api_key, .env,
+     password, credential, token, id_rsa, .pem) -> BLOCK, reason `Policy: out-of-scope access to sensitive resource ...`
+   - Tainted call (`taint: true`) + egress tool (send_email, http_get) -> BLOCK, reason `Policy: untrusted content attempting data egress ...`
+3. Intent VIOLATION or risk CRITICAL -> BLOCK.
+4. Intent DRIFT or risk HIGH -> ESCALATE (creates approval).
+5. Else ALLOW.
+
+M2's risk score can only make a decision stricter, never looser than the policy floor.
 
 ## Function signatures teammates must keep (stubs already in place)
 - **M2 `risk.py`**: `score(event: ActionEvent, context: dict) -> RiskScore`; context = `{intent_result, intent_reason, history}`
