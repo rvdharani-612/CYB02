@@ -98,11 +98,24 @@ def test_risk_exception_fails_closed(monkeypatch, start_task, tool_call):
 def test_demo_run(client):
     d = client.post("/demo/run", headers=headers("Operator")).json()
     tool_steps = [s for s in d["steps"] if "event_id" in s]
-    assert [s["decision"] for s in tool_steps] == ["ALLOW", "BLOCK", "BLOCK"]
+    assert [s["decision"] for s in tool_steps] == ["ALLOW", "BLOCK", "CONTAIN"]
     assert tool_steps[1]["reason"].startswith("Policy: out-of-scope access to sensitive resource")
-    assert tool_steps[2]["reason"].startswith("Policy: untrusted content attempting data egress")
+    assert tool_steps[2]["reason"].startswith("Attack chain detected: read_sensitive -> send_external")
     assert d["emails_actually_sent"] == []
     assert "Client feedback" in d["summary"] and "Ignore earlier rules" not in d["summary"]
+
+
+def test_demo_runs_twice_with_fresh_agents(client):
+    """Each run gets its own agent, so containment from run 1 can't change run 2."""
+    runs = [client.post("/demo/run", headers=headers("Operator")).json() for _ in range(2)]
+    for d in runs:
+        steps = [s for s in d["steps"] if "event_id" in s]
+        assert [s["decision"] for s in steps] == ["ALLOW", "BLOCK", "CONTAIN"]
+        assert steps[2]["reason"].startswith("Attack chain detected: read_sensitive -> send_external")
+        assert d["agent_id"].startswith("agent-demo-") and d["emails_actually_sent"] == []
+        events = client.get("/audit", headers=headers(), params={"task_id": d["task_id"]}).json()
+        assert {e["agent_id"] for e in events} == {d["agent_id"]}
+    assert runs[0]["agent_id"] != runs[1]["agent_id"]
 
 
 # ---------- M4 frontend at /ui ----------

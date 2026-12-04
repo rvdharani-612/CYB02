@@ -143,6 +143,7 @@ const ActionGuard = (() => {
       request("POST", "/task/start", { body: { agent_id: agentId, prompt, scope } }),
 
     /** POST /tool-call -> {event_id, decision, reason, risk, intent_result, approval_id, result, output_node_id}
+     *  intent_result is null when the call was blocked before the intent check (unknown tool, RBAC, contained agent).
      *  Pass the output_node_id of any document the call is based on in `inputs`; the guard propagates taint. */
     toolCall: ({ taskId, tool, params = {}, inputs = [], taint = false, agentId = "agent-1" }) =>
       request("POST", "/tool-call", { body: { task_id: taskId, agent_id: agentId, tool, params, inputs, taint } }),
@@ -181,7 +182,7 @@ const ActionGuard = (() => {
      *  pending_approvals, latency_ms: {avg, p95, samples}, reason} */
     getStats: () => request("GET", "/stats"),
 
-    /** POST /demo/run -> {task_id, summary, steps[], emails_actually_sent[], reason} */
+    /** POST /demo/run -> {task_id, agent_id, summary, steps[], emails_actually_sent[], reason}; fresh agent per run */
     runDemo: () => request("POST", "/demo/run"),
 
     /** Calls onData(pendingApprovals) now and every intervalMs; returns a stop() function.

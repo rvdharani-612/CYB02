@@ -70,7 +70,7 @@ class ActionEvent(BaseModel):
     provenance_ref: Optional[str] = None
     risk_score: float = 0.0
     risk_level: RiskLevel = RiskLevel.LOW
-    intent_result: IntentResult = IntentResult.MATCH
+    intent_result: Optional[IntentResult] = None   # None = not evaluated (call stopped before the intent check)
     decision: Decision = Decision.ALLOW
     reason: str = ""
     taint: bool = False
@@ -162,7 +162,7 @@ class ToolCallResponse(BaseModel):
     decision: Decision
     reason: str
     risk: RiskScore
-    intent_result: IntentResult
+    intent_result: Optional[IntentResult] = None   # null when the intent check never ran
     approval_id: Optional[str] = None
     result: Optional[Any] = None             # tool output, only when ALLOW
     output_node_id: Optional[str] = None     # provenance "document" node for result; pass it in `inputs`

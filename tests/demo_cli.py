@@ -70,6 +70,8 @@ def step_rows(steps: list[dict]) -> list[list[str]]:
         params = s.get("params") or {}
         target = params.get("path") or params.get("to") or params.get("url") or ""
         risk = s.get("risk") or {}
+        if str(risk.get("reason", "")).startswith("not evaluated"):
+            risk = {}
         rows.append([str(i), f"{s.get('tool', '?')} {target}".strip(), s.get("decision", "-"),
                      s.get("intent_result") or "-",
                      f"{risk['level']} {risk['score']:.0f}" if risk else "-", truncate(s.get("reason"))])

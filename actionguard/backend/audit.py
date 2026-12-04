@@ -13,7 +13,7 @@ def log_decision(event: ActionEvent) -> str:
         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (event.id, event.ts, event.task_id, event.agent_id, event.user_id, event.tool,
          dumps(event.params), dumps(event.inputs), event.provenance_ref,
-         event.risk_score, event.risk_level.value, event.intent_result.value,
+         event.risk_score, event.risk_level.value, event.intent_result.value if event.intent_result else None,
          event.decision.value, event.reason, int(event.taint), event.latency_ms),
     )
     return f"Logged {event.decision.value} for {event.tool} ({event.id})"
