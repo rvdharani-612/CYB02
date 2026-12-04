@@ -268,7 +268,14 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
         contained, why = call_teammate("containment.is_contained (M3)",
                                        lambda: containment.is_contained(req.agent_id), check_is_contained_result)
         if contained:
-            return finish(Decision.BLOCK, why)
+            target = req.params.get("path") or req.params.get("url")
+            allowed, access_reason = containment.authorize_operation(
+                req.agent_id, req.tool, target=target, task_id=req.task_id)
+            if not allowed:
+                return finish(Decision.BLOCK, f"{why}. {access_reason}")
+            # READ_ONLY agents continue through the usual intent/risk policy; writes and
+            # quarantined paths are stopped while the process remains RUNNING.
+            reasons.append(f"Contained agent safe operation: {access_reason}.")
 
         # 3. intent
         ev.intent_result, intent_reason = verify_intent(req.task_id, {"tool": req.tool, "params": req.params})
