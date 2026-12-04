@@ -1,0 +1,49 @@
+# ActionGuard: Runtime Security Firewall for Autonomous AI Agents
+
+## Run
+```
+pip install fastapi uvicorn pydantic
+cd backend && uvicorn main:app --reload      # docs at http://localhost:8000/docs
+curl -X POST localhost:8000/demo/run          # full hidden-text PDF attack demo
+```
+Every request sends headers `X-User-Id` and `X-Role` (Admin | Analyst | Operator | Auditor).
+
+## API contract (M1 owns; changes go through M1)
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| POST | /task/start | `{agent_id, prompt, scope:{allowed_tools, allowed_paths, allowed_domains, allowed_recipients}}` | `{task_id, prompt_hash, reason}` |
+| POST | /tool-call | `{task_id, agent_id, tool, params, inputs[], taint}` | `{event_id, decision, reason, risk:RiskScore, intent_result, approval_id, result}` |
+| GET | /provenance/{task_id} | none | `{nodes[], edges[]}` |
+| GET | /provenance/day | none | `{nodes[], edges[], reason}` (last 24h) |
+| GET | /audit | `?task_id&decision&tool&agent_id&limit` | `ActionEvent[]` |
+| GET | /approvals | none | pending approvals joined with their event |
+| POST | /approvals/{id} | `{approve: bool, reason}` | `{id, status, reason}` (Admin/Operator only) |
+| GET | /canaries | none | `{canaries[], alerts[]}` |
+| GET | /containment | none | active ContainmentAction rows |
+| GET | /checkpoints/{task} | none | Checkpoint[] |
+| POST | /recover/{task} | none | `{task_id, decision:"RECOVER", state, reason}` (Admin only) |
+
+## Interception pipeline (`interception.intercept`)
+unknown tool -> RBAC -> agent quarantined? -> **verify_intent** -> **canary.check** (M3)
+-> **risk.score** + **chains.detect_chain** (M2) -> decision -> containment/approval -> audit -> run tool only if ALLOW.
+If a teammate module raises an exception, the guard **fails closed** (risk=CRITICAL / BLOCK).
+
+Decision rules: canary hit or chain -> CONTAIN; intent VIOLATION or risk CRITICAL -> BLOCK;
+DRIFT or HIGH -> ESCALATE (creates approval); else ALLOW.
+
+## Function signatures teammates must keep (stubs already in place)
+- **M2 `risk.py`**: `score(event: ActionEvent, context: dict) -> RiskScore`; context = `{intent_result, intent_reason, history}`
+- **M2 `chains.py`**: `detect_chain(task_id, event, history) -> (bool, reason)`
+- **M3 `canary.py`**: `check(event) -> (hit, canary_id, reason)`, `list_canaries() -> list`
+- **M3 `containment.py`**: `contain(event, reason) -> (ContainmentAction, reason)`, `is_contained(agent_id) -> (bool, reason)`, `active_state() -> list`
+- **M2 `recovery.py`**: `save_checkpoint(task_id, state)`, `list_checkpoints(task_id)`, `recover(task_id) -> (state, reason)`
+
+Every function returns a reason string (Rule 7).
+
+## RBAC (ROLE_TOOLS in interception.py, role checks in main.py)
+| Role | Tools | Approve | Recover |
+|---|---|---|---|
+| Admin | all | yes | yes |
+| Operator | read_file, send_email, http_get | yes | no |
+| Analyst | read_file, http_get | no | no |
+| Auditor | none (read-only views) | no | no |
