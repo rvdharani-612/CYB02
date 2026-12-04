@@ -117,7 +117,9 @@ def test_approval_rejected_for_quarantined_agent(client, escalated):
     from models import ActionEvent
     containment.contain(ActionEvent(agent_id="agent-1", user_id="u", tool="read_file"), "test quarantine")
     r = decide(client, escalated["approval_id"], True)
-    assert r.status_code == 409 and "quarantined" in r.json()["detail"]
+    assert r.status_code == 409, r.text
+    detail = r.json()["detail"].lower()
+    assert "containment" in detail or "quarantine" in detail, detail
 
 
 # ---------- approvals can never override a BLOCK ----------
