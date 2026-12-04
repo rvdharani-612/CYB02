@@ -41,8 +41,9 @@ def timed(fn, *args):
     return out
 
 
-def ok(problem):
-    assert problem is None, problem
+def ok(verdict):
+    passed, reason = verdict
+    assert passed, reason
 
 
 @pytest.fixture

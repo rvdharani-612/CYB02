@@ -170,4 +170,4 @@ class ToolCallResponse(BaseModel):
 
 class ApprovalDecision(BaseModel):
     approve: bool
-    reason: str
+    reason: str = Field(min_length=1, pattern=r"\S")   # Rule 7: reviewers must say why

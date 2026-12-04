@@ -128,57 +128,61 @@ def _is_tuple(out, n: int) -> str | None:
     return None
 
 
-def _reason_ok(r) -> str | None:
+def _reason_problem(r) -> str | None:
     return None if isinstance(r, str) and r.strip() else f"reason {r!r:.40} (must be a non-empty str)"
 
 
-# Each returns None when the value matches API_CONTRACT.md, else what is wrong with it.
+def _verdict(problem: str | None, ok_reason: str) -> tuple[bool, str]:
+    return (False, problem) if problem else (True, ok_reason)
+
+
+# Each check returns (ok, reason): whether the value matches API_CONTRACT.md, and why (Rule 7).
 # tests/test_contracts.py uses these same checks, so the guard and the contract tests agree.
-def check_risk_result(out) -> str | None:
+def check_risk_result(out) -> tuple[bool, str]:
     if not isinstance(out, RiskScore):
-        return f"{type(out).__name__}, expected RiskScore"
+        return False, f"{type(out).__name__}, expected RiskScore"
     if not 0 <= out.score <= 100:
-        return f"score {out.score}, expected 0-100"
-    return _reason_ok(out.reason)
+        return False, f"score {out.score}, expected 0-100"
+    return _verdict(_reason_problem(out.reason), f"valid RiskScore ({out.level.value}, {out.score:.0f})")
 
 
-def check_canary_result(out) -> str | None:
+def check_canary_result(out) -> tuple[bool, str]:
     if (bad := _is_tuple(out, 3)):
-        return bad
+        return False, bad
     hit, canary_id, reason = out
     if not isinstance(hit, bool):
-        return f"hit {hit!r}, expected bool"
+        return False, f"hit {hit!r}, expected bool"
     if not (canary_id is None or isinstance(canary_id, str)) or (hit and not canary_id):
-        return f"canary_id {canary_id!r}, expected str when hit (else str or None)"
-    return _reason_ok(reason)
+        return False, f"canary_id {canary_id!r}, expected str when hit (else str or None)"
+    return _verdict(_reason_problem(reason), f"valid (hit, canary_id, reason) with hit={hit}")
 
 
-def check_chain_result(out) -> str | None:
+def check_chain_result(out) -> tuple[bool, str]:
     if (bad := _is_tuple(out, 2)):
-        return bad
+        return False, bad
     if not isinstance(out[0], bool):
-        return f"is_chain {out[0]!r}, expected bool"
-    return _reason_ok(out[1])
+        return False, f"flag {out[0]!r}, expected bool"
+    return _verdict(_reason_problem(out[1]), f"valid (bool, reason) with flag={out[0]}")
 
 
-def check_is_contained_result(out) -> str | None:
+def check_is_contained_result(out) -> tuple[bool, str]:
     return check_chain_result(out)
 
 
-def check_contain_result(out) -> str | None:
+def check_contain_result(out) -> tuple[bool, str]:
     if (bad := _is_tuple(out, 2)):
-        return bad
+        return False, bad
     if not isinstance(out[0], ContainmentAction):
-        return f"{type(out[0]).__name__}, expected ContainmentAction"
-    return _reason_ok(out[1])
+        return False, f"{type(out[0]).__name__}, expected ContainmentAction"
+    return _verdict(_reason_problem(out[1]), f"valid (ContainmentAction, reason) for {out[0].target}")
 
 
-def check_save_checkpoint_result(out) -> str | None:
+def check_save_checkpoint_result(out) -> tuple[bool, str]:
     if (bad := _is_tuple(out, 2)):
-        return bad
+        return False, bad
     if not isinstance(out[0], Checkpoint):
-        return f"{type(out[0]).__name__}, expected Checkpoint"
-    return _reason_ok(out[1])
+        return False, f"{type(out[0]).__name__}, expected Checkpoint"
+    return _verdict(_reason_problem(out[1]), f"valid (Checkpoint, reason) {out[0].id}")
 
 
 def call_teammate(label: str, fn, check):
@@ -192,9 +196,9 @@ def call_teammate(label: str, fn, check):
         raise TeammateFailure(f"{label} timed out after {TEAMMATE_TIMEOUT_S * 1000:.0f} ms") from None
     except Exception as e:  # noqa: BLE001
         raise TeammateFailure(f"{label} raised {type(e).__name__}: {e}") from None
-    problem = check(out)
-    if problem:
-        raise TeammateFailure(f"{label} returned {problem}")
+    ok, why = check(out)
+    if not ok:
+        raise TeammateFailure(f"{label} returned {why}")
     return out
 
 

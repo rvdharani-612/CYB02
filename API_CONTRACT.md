@@ -1,17 +1,58 @@
 # ActionGuard: Runtime Security Firewall for Autonomous AI Agents
 
 ## Run
+From the repo root:
 ```
-pip install -r requirements.txt               # from the repo root
-cd actionguard/backend && uvicorn main:app --reload      # docs at http://localhost:8000/docs
-curl -X POST localhost:8000/demo/run          # full hidden-text PDF attack demo
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cd actionguard/backend && ../../.venv/bin/uvicorn main:app --port 8002 --reload
 ```
-Any free port works: e.g. `uvicorn main:app --port 8002`, then use `localhost:8002` in the URLs above.
-Every request sends headers `X-User-Id` and `X-Role` (Admin | Analyst | Operator | Auditor).
+- API docs: http://localhost:8002/docs. M4's frontend: http://localhost:8002/ui.
+- Any free port works (the examples use 8002); pass the same base URL to the clients below.
+- SQLite database: `actionguard/data/actionguard.db` (git-ignored). Set `ACTIONGUARD_DB` to use another file.
+  New tables and columns are added on startup.
+
+**Demo** (server must be running):
+```
+python3 tests/demo_cli.py                           # coloured table + /stats + provenance edges
+python3 tests/demo_cli.py http://localhost:8000     # other base URL; --no-color for plain text
+curl -X POST localhost:8002/demo/run                # raw JSON
+```
+
+**Tests:** `.venv/bin/python -m pytest tests` (no server needed; every test uses its own temp database).
+
+**Frontend client:** M4, use `tests/m4_api_examples.js` (fetch-based, one function per endpoint, usage examples at
+the top). Paste it into `app.js`; with the page served from `/ui`, call `ActionGuard.setBaseUrl(location.origin)`.
+
+**Auth:** every request sends the headers `X-User-Id` and `X-Role` (Admin | Operator | Analyst | Auditor).
+They are trusted as sent: this is demo RBAC, not authentication. Missing headers default to `demo-user` / `Operator`.
+An unknown role gets 403.
+
+## Architecture: interception pipeline
+```
+ agent ──POST /tool-call──▶ intercept()                                      (interception.py)
+                              │
+   taint propagation ◀────────┤ any input node tainted? -> taint=true
+                              ▼
+   unknown tool? ──────────────────────────────────────────────▶ BLOCK
+   RBAC: role may call tool? ─────────────── no ──────────────▶ BLOCK
+   containment.is_contained (M3) ─────────── yes ─────────────▶ BLOCK
+   verify_intent: signed anchor vs tool/path/url/recipient ──▶ MATCH | DRIFT | VIOLATION
+   canary.check (M3) ─────────────────────── hit ─────────────▶ CONTAIN ─▶ containment.contain (M3)
+   risk.score (M2) + chains.detect_chain (M2) ─ chain ────────▶ CONTAIN ─▶ containment.contain (M3)
+     (each teammate call: 200 ms timeout + return-type check; error / timeout / bad type ▶ BLOCK)
+   policy floor (sensitive + DRIFT, tainted + sensitive, tainted egress) ▶ BLOCK (or ESCALATE)
+   risk-based decision ──────────────────────────────────────▶ BLOCK | ESCALATE | ALLOW
+                              │
+                              ▼
+   ESCALATE ─▶ approval row (5 min) ─▶ POST /approvals/{id} ─▶ new ALLOW (runs tool) or BLOCK event
+   ALLOW    ─▶ run mock tool ─▶ recovery.save_checkpoint (M2)
+   always   ─▶ audit.log_decision (events + latency_ms) ─▶ provenance nodes/edges ─▶ response with reason
+```
 
 ## API contract (M1 owns; changes go through M1)
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
+| GET | /health | none | `{status, reason}` (no role needed) |
 | POST | /task/start | `{agent_id, prompt, scope:{allowed_tools, allowed_paths, allowed_domains, allowed_recipients}}` | `{task_id, prompt_hash, reason}` |
 | POST | /tool-call | `{task_id, agent_id, tool, params, inputs[], taint}` | `{event_id, decision, reason, risk:RiskScore, intent_result, approval_id, result, output_node_id}` |
 | GET | /provenance/{task_id} | none | `{nodes[], edges[], reason}` |
@@ -24,12 +65,15 @@ Every request sends headers `X-User-Id` and `X-Role` (Admin | Analyst | Operator
 | GET | /checkpoints/{task} | none | Checkpoint[] |
 | POST | /recover/{task} | none | `{task_id, decision:"RECOVER", state, reason}` (Admin only) |
 | GET | /stats | none | `{total_events, by_decision{}, by_risk_level{}, by_intent_result{}, tainted, pending_approvals, latency_ms:{avg, p95, samples}, reason}` (any viewer role) |
+| POST | /demo/run | none | `{task_id, summary, steps[], emails_actually_sent[], reason}`; each guard step is a /tool-call response plus `tool`, `params` |
+| GET | /ui | none | M4's `actionguard/frontend` (static files, `index.html` at `/ui`); no role needed |
 
 ## Approvals (ESCALATE flow)
 - Only an ESCALATE decision creates an approval. BLOCK and CONTAIN never do, so a policy-floor BLOCK can't be approved.
 - Each approval expires 5 minutes after the request (`approvals.expires_at`) and can be decided once.
+- The reviewer's `reason` is required (non-empty, else 422).
 - Approve: the original tool call runs, a **new** ALLOW event is logged (reason `Approved by <user>: <reason>`,
-  `inputs` = [original event id]) and the tool output is returned as `result`.
+  same `inputs` as the original, linked to it by an `approved_from` provenance edge) and the tool output is returned as `result`.
 - Deny: a new BLOCK event is logged (reason `Denied by <user>: <reason>`), `result` is null.
 - `status` is APPROVED or DENIED; `decision` is the new event's decision.
 - No self-approval: the reviewer's user id must differ from the user id on the original event (403).
@@ -114,10 +158,19 @@ M2's risk score can only make a decision stricter, never looser than the policy 
 
 Every function returns a reason string (Rule 7).
 
-## RBAC (ROLE_TOOLS in interception.py, role checks in main.py)
-| Role | Tools | Approve | Recover |
-|---|---|---|---|
-| Admin | all | yes | yes |
-| Operator | read_file, send_email, http_get | yes | no |
-| Analyst | read_file, http_get | no | no |
-| Auditor | none (read-only views) | no | no |
+## RBAC (ROLE_TOOLS in interception.py; CAN_RUN / CAN_APPROVE / CAN_RECOVER / CAN_VIEW in main.py)
+| Role | Tools | Start tasks | Approve | Recover | View |
+|---|---|---|---|---|---|
+| Admin | all | yes | yes | yes | yes |
+| Operator | read_file, send_email, http_get | yes | yes | no | yes |
+| Analyst | read_file, http_get | yes | no | no | yes |
+| Auditor | none | no | no | no | yes |
+
+- **Tools:** a `/tool-call` the role may not make returns 200 with decision BLOCK and an `RBAC:` reason, so the
+  attempt is in the audit log. All other denials are HTTP 403 with the reason in `detail`.
+- **Start tasks:** `POST /task/start` and `POST /demo/run`.
+- **Approve:** `POST /approvals/{id}`, never your own request.
+- **Recover:** `POST /recover/{task}`.
+- **View:** `GET /provenance/*`, `/audit`, `/approvals`, `/canaries`, `/containment`, `/checkpoints/*`, `/stats`.
+- `/health` and `/ui` need no role.
+- `tests/test_rbac_rule7.py` parses this table and fails if it stops matching the code.

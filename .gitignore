@@ -2,3 +2,5 @@
 __pycache__/
 *.pyc
 actionguard/data/actionguard.db
+.pytest_cache/
+actionguard/data/actionguard.db-*

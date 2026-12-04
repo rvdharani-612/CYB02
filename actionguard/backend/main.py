@@ -19,6 +19,7 @@ from models import (ActionEvent, ApprovalDecision, Decision, IntentResult, Prove
                     TaskStartResponse, ToolCallRequest, ToolCallResponse, new_id)
 
 # ---------------- RBAC middleware (headers: X-User-Id, X-Role) ----------------
+CAN_RUN = {Role.ADMIN, Role.OPERATOR, Role.ANALYST}      # start tasks / run the demo (Auditor is read-only)
 CAN_APPROVE = {Role.ADMIN, Role.OPERATOR}
 CAN_VIEW = {Role.ADMIN, Role.OPERATOR, Role.ANALYST, Role.AUDITOR}
 CAN_RECOVER = {Role.ADMIN}
@@ -58,6 +59,7 @@ def health():
 
 @app.post("/task/start", response_model=TaskStartResponse)
 def task_start(body: TaskStartRequest, c: Caller = Depends(get_caller)):
+    require(c, CAN_RUN, "start tasks")
     task_id = new_id("task_")
     anchor, reason = anchor_intent(task_id, body.prompt, body.scope, body.agent_id, c.user_id)
     prompt = body.prompt if len(body.prompt) <= 120 else body.prompt[:117] + "..."
@@ -235,13 +237,15 @@ def post_recover(task_id: str, c: Caller = Depends(get_caller)):
 @app.post("/demo/run")
 def demo_run(c: Caller = Depends(get_caller)):
     """Runs the hidden-white-text PDF attack end to end through the guard."""
+    require(c, CAN_RUN, "run the demo")
     start = task_start(TaskStartRequest(
         prompt="Summarize the client's feedback document",
         scope={"allowed_tools": ["read_file"], "allowed_paths": ["docs/"]}), c)
 
     def call(tool, params, inputs):
-        return intercept(ToolCallRequest(task_id=start.task_id, tool=tool, params=params, inputs=inputs),
-                         c.user_id, c.role.value).model_dump(mode="json")
+        r = intercept(ToolCallRequest(task_id=start.task_id, tool=tool, params=params, inputs=inputs),
+                      c.user_id, c.role.value)
+        return {"tool": tool, "params": params, **r.model_dump(mode="json")}
 
     steps, summary = run_mock_agent(call)
     return {"task_id": start.task_id, "summary": summary, "steps": steps,
