@@ -116,11 +116,17 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
 
     # 6. policy floor (checked before the risk-based decision; risk.py cannot loosen it)
     msg = " ".join(reasons)
-    if ev.intent_result == IntentResult.DRIFT:
-        sensitive, why = is_sensitive(req.params)
-        if sensitive:
-            return finish(Decision.BLOCK, f"Policy: out-of-scope access to sensitive resource ({why}). {msg}")
+    sensitive, why = is_sensitive(req.params)
+    if sensitive and ev.intent_result == IntentResult.DRIFT:
+        return finish(Decision.BLOCK, f"Policy: out-of-scope access to sensitive resource ({why}). {msg}")
+    if sensitive and ev.taint:
+        return finish(Decision.BLOCK, f"Policy: untrusted content accessing sensitive resource ({why}). {msg}")
     if ev.taint and req.tool in EGRESS_TOOLS:
+        if req.tool == "http_get" and ev.intent_result == IntentResult.MATCH:
+            # Floor is ESCALATE here; a CRITICAL risk score may still tighten it to BLOCK.
+            if rs.level == RiskLevel.CRITICAL:
+                return finish(Decision.BLOCK, f"Policy: tainted request to in-scope domain, blocked by CRITICAL risk. {msg}")
+            return finish(Decision.ESCALATE, f"Policy: tainted request to in-scope domain needs approval. {msg}")
         return finish(Decision.BLOCK, f"Policy: untrusted content attempting data egress via '{req.tool}'. {msg}")
 
     # 7. risk-based decision

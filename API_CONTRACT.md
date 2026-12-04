@@ -29,12 +29,18 @@ unknown tool -> RBAC -> agent quarantined? -> **verify_intent** -> **canary.chec
 -> **risk.score** + **chains.detect_chain** (M2) -> **policy floor** -> decision -> containment/approval -> audit -> run tool only if ALLOW.
 If a teammate module raises an exception, the guard **fails closed** (risk=CRITICAL / BLOCK).
 
+Path safety (`intent.verify_intent`): a `path` param containing `..`, a backslash or a null byte, or an absolute
+path, is intent VIOLATION. Other paths are normalized with `posixpath.normpath` before the `allowed_paths` prefix check.
+
 Decision rules, in order:
 1. Canary hit or attack chain -> CONTAIN.
 2. **Policy floor** (hard rules in `interception.py`, independent of `risk.py`):
    - Intent DRIFT + params touch a sensitive resource (`SENSITIVE_PATTERNS`: secret, api_key, .env,
      password, credential, token, id_rsa, .pem) -> BLOCK, reason `Policy: out-of-scope access to sensitive resource ...`
-   - Tainted call (`taint: true`) + egress tool (send_email, http_get) -> BLOCK, reason `Policy: untrusted content attempting data egress ...`
+   - Tainted call + params touch a sensitive resource, even with intent MATCH -> BLOCK, reason `Policy: untrusted content accessing sensitive resource ...`
+   - Tainted call (`taint: true`) + egress tool (send_email, http_get) -> BLOCK, reason `Policy: untrusted content attempting data egress ...`.
+     Exception: tainted `http_get` with intent MATCH (domain in scope) -> ESCALATE, reason
+     `Policy: tainted request to in-scope domain needs approval` (BLOCK if risk is CRITICAL).
 3. Intent VIOLATION or risk CRITICAL -> BLOCK.
 4. Intent DRIFT or risk HIGH -> ESCALATE (creates approval).
 5. Else ALLOW.
