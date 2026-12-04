@@ -1,10 +1,12 @@
 """ActionGuard API. Owner: M1 (integration owner). Run: cd backend && uvicorn main:app --reload"""
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 import audit, canary, containment, recovery
 from db import execute, init_db, rows
@@ -245,3 +247,11 @@ def demo_run(c: Caller = Depends(get_caller)):
     return {"task_id": start.task_id, "summary": summary, "steps": steps,
             "emails_actually_sent": OUTBOX,
             "reason": "Demo complete: injected actions were intercepted" if not OUTBOX else "WARNING: email leaked"}
+
+
+# ---------- M4 frontend ----------
+# Serves actionguard/frontend (owned by M4) at /ui, e.g. http://localhost:8002/ui.
+# Mounted last so it can never shadow an API route.
+FRONTEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
+if os.path.isdir(FRONTEND_DIR):
+    app.mount("/ui", StaticFiles(directory=FRONTEND_DIR, html=True), name="ui")
