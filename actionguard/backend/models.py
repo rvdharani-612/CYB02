@@ -74,20 +74,27 @@ class ActionEvent(BaseModel):
     decision: Decision = Decision.ALLOW
     reason: str = ""
     taint: bool = False
+    latency_ms: Optional[float] = None      # guard decision time; None for human (approval) decisions
 
 
 class ProvenanceNode(BaseModel):
     id: str
-    type: str                                # prompt | document | tool_call | output
+    type: str                                # prompt | tool_call | document
     label: str
     tainted: bool = False
     source: str = ""
+    task_id: Optional[str] = None
+    ts: float = Field(default_factory=now)
+    decision: Optional[str] = None           # tool_call nodes only
+    reason: str = ""                         # why it exists / why it is (not) tainted
 
 
 class ProvenanceEdge(BaseModel):
     from_id: str
     to_id: str
-    relation: str                            # read_from | derived | triggered
+    relation: str                            # triggered | produced | influenced | approved_from | denied_from
+    task_id: Optional[str] = None
+    ts: float = Field(default_factory=now)
 
 
 class ContainmentAction(BaseModel):
@@ -158,8 +165,9 @@ class ToolCallResponse(BaseModel):
     intent_result: IntentResult
     approval_id: Optional[str] = None
     result: Optional[Any] = None             # tool output, only when ALLOW
+    output_node_id: Optional[str] = None     # provenance "document" node for result; pass it in `inputs`
 
 
 class ApprovalDecision(BaseModel):
     approve: bool
-    reason: str
+    reason: str = Field(min_length=1, pattern=r"\S")   # Rule 7: reviewers must say why

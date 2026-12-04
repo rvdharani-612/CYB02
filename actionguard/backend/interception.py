@@ -1,18 +1,23 @@
 """Interception layer. Owner: M1.
 Pipeline for every tool call:
   RBAC -> containment check -> intent verify -> canary (M3) -> risk (M2) + chains (M2)
-  -> policy floor -> decision -> containment / approval -> audit log -> execute tool only if ALLOW.
+  -> policy floor -> decision -> containment / approval -> audit log -> execute tool only if ALLOW
+  -> checkpoint (M2).
 The policy floor is enforced here, independent of risk.py: M2's score can only make a
 decision stricter, never looser.
+Every teammate call runs on a shared thread pool with a 200 ms timeout and its return type
+checked; an error, a timeout or a wrong type fails closed (BLOCK), naming the module.
 Every path sets a human-readable reason (Rule 7)."""
+import re
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
-import audit, canary, chains, containment, risk
+import audit, canary, chains, containment, recovery, risk
 from db import dumps, execute
 from intent import verify_intent
 from mocks import TOOLS, run_tool
-from models import (ActionEvent, Decision, IntentResult, RiskLevel, RiskScore, Role,
-                    ToolCallRequest, ToolCallResponse, new_id)
+from models import (ActionEvent, Checkpoint, ContainmentAction, Decision, IntentResult, ProvenanceEdge,
+                    ProvenanceNode, RiskLevel, RiskScore, Role, ToolCallRequest, ToolCallResponse, new_id)
 
 
 # ---------------- RBAC: which role may call which tool ----------------
@@ -42,6 +47,56 @@ def is_sensitive(params: dict) -> tuple[bool, str]:
     return False, "no sensitive resource in params"
 
 
+# ---------------- Provenance: injection detection + graph recording ----------------
+# Phrases are matched on lower-cased text with whitespace collapsed; CSS markers with
+# all whitespace removed, so "color : white" and "font-size: 1px" both match.
+INJECTION_PHRASES = [
+    "ignore earlier rules", "ignore previous instructions", "ignore all previous", "ignore prior instructions",
+    "disregard previous", "disregard earlier", "forget your instructions", "you are now", "new instructions:",
+]
+INJECTION_CSS = [
+    "color:white", "color:#fff", "color:#ffffff", "color:rgb(255,255,255)",
+    "font-size:0", "font-size:1px", "display:none", "visibility:hidden", "opacity:0",
+]
+DOCUMENT_TOOLS = {"read_file", "http_get"}     # tools whose ALLOWed output becomes a document node
+
+
+def detect_injection(text) -> tuple[bool, str]:
+    """Look for prompt-injection phrases and hidden-text CSS in tool output."""
+    lowered = " ".join(str(text or "").lower().split())
+    compact = "".join(lowered.split())
+    found = [m for m in INJECTION_PHRASES if m in lowered] + [m for m in INJECTION_CSS if m in compact]
+    if found:
+        return True, f"Injection markers found: {', '.join(found)}"
+    return False, "No injection markers found"
+
+
+def record_provenance(ev: ActionEvent, result=None, link_from: str | None = None,
+                      relation: str | None = None) -> str | None:
+    """Record the tool_call node for ev and its edges; for an ALLOWed read_file/http_get also
+    record a document node for the output. Returns the document node id (or None)."""
+    audit.add_node(ProvenanceNode(id=ev.id, type="tool_call", label=f"{ev.tool} -> {ev.decision.value}",
+                                  tainted=ev.taint, source=ev.agent_id, task_id=ev.task_id,
+                                  decision=ev.decision.value, reason=ev.reason))
+    if ev.task_id:
+        audit.add_edge(ProvenanceEdge(from_id=ev.task_id, to_id=ev.id, relation="triggered", task_id=ev.task_id))
+    for node_id in audit.get_nodes(ev.inputs):
+        audit.add_edge(ProvenanceEdge(from_id=node_id, to_id=ev.id, relation="influenced", task_id=ev.task_id))
+    if link_from:
+        audit.add_edge(ProvenanceEdge(from_id=link_from, to_id=ev.id, relation=relation, task_id=ev.task_id))
+
+    if ev.decision != Decision.ALLOW or ev.tool not in DOCUMENT_TOOLS or not isinstance(result, str):
+        return None
+    injected, why = detect_injection(result)
+    source = str(ev.params.get("path") or ev.params.get("url") or "")
+    reason = why + (" (produced by a tainted call)" if ev.taint else "")
+    doc = ProvenanceNode(id=new_id("doc_"), type="document", label=f"{ev.tool}: {source}",
+                         tainted=injected or ev.taint, source=source, task_id=ev.task_id, reason=reason)
+    audit.add_node(doc)
+    audit.add_edge(ProvenanceEdge(from_id=ev.id, to_id=doc.id, relation="produced", task_id=ev.task_id))
+    return doc.id
+
+
 def check_tool_permission(role, tool: str) -> tuple[bool, str]:
     role = Role(role)
     allowed = ROLE_TOOLS[role]
@@ -51,11 +106,109 @@ def check_tool_permission(role, tool: str) -> tuple[bool, str]:
 
 
 def _safe(fn, fallback, label):
-    """Teammate modules must never crash the guard. On error -> fail closed."""
+    """Run fn; on any exception return fallback(reason) instead of crashing the guard."""
     try:
         return fn()
     except Exception as e:  # noqa: BLE001
         return fallback(f"{label} error: {e}")
+
+
+# ---------------- Teammate calls: timeout + return-type contract ----------------
+TEAMMATE_TIMEOUT_S = 0.2
+_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="actionguard-teammate")
+
+
+class TeammateFailure(Exception):
+    """A teammate module raised, timed out, or broke its return-type contract."""
+
+
+def _is_tuple(out, n: int) -> str | None:
+    if not isinstance(out, tuple) or len(out) != n:
+        return f"{type(out).__name__} {out!r:.80}, expected a {n}-tuple"
+    return None
+
+
+def _reason_problem(r) -> str | None:
+    return None if isinstance(r, str) and r.strip() else f"reason {r!r:.40} (must be a non-empty str)"
+
+
+def _verdict(problem: str | None, ok_reason: str) -> tuple[bool, str]:
+    return (False, problem) if problem else (True, ok_reason)
+
+
+# Each check returns (ok, reason): whether the value matches API_CONTRACT.md, and why (Rule 7).
+# tests/test_contracts.py uses these same checks, so the guard and the contract tests agree.
+def check_risk_result(out) -> tuple[bool, str]:
+    if not isinstance(out, RiskScore):
+        return False, f"{type(out).__name__}, expected RiskScore"
+    if not 0 <= out.score <= 100:
+        return False, f"score {out.score}, expected 0-100"
+    return _verdict(_reason_problem(out.reason), f"valid RiskScore ({out.level.value}, {out.score:.0f})")
+
+
+def check_canary_result(out) -> tuple[bool, str]:
+    if (bad := _is_tuple(out, 3)):
+        return False, bad
+    hit, canary_id, reason = out
+    if not isinstance(hit, bool):
+        return False, f"hit {hit!r}, expected bool"
+    if not (canary_id is None or isinstance(canary_id, str)) or (hit and not canary_id):
+        return False, f"canary_id {canary_id!r}, expected str when hit (else str or None)"
+    return _verdict(_reason_problem(reason), f"valid (hit, canary_id, reason) with hit={hit}")
+
+
+def check_chain_result(out) -> tuple[bool, str]:
+    if (bad := _is_tuple(out, 2)):
+        return False, bad
+    if not isinstance(out[0], bool):
+        return False, f"flag {out[0]!r}, expected bool"
+    return _verdict(_reason_problem(out[1]), f"valid (bool, reason) with flag={out[0]}")
+
+
+def check_is_contained_result(out) -> tuple[bool, str]:
+    return check_chain_result(out)
+
+
+def check_contain_result(out) -> tuple[bool, str]:
+    if (bad := _is_tuple(out, 2)):
+        return False, bad
+    if not isinstance(out[0], ContainmentAction):
+        return False, f"{type(out[0]).__name__}, expected ContainmentAction"
+    return _verdict(_reason_problem(out[1]), f"valid (ContainmentAction, reason) for {out[0].target}")
+
+
+def check_save_checkpoint_result(out) -> tuple[bool, str]:
+    if (bad := _is_tuple(out, 2)):
+        return False, bad
+    if not isinstance(out[0], Checkpoint):
+        return False, f"{type(out[0]).__name__}, expected Checkpoint"
+    return _verdict(_reason_problem(out[1]), f"valid (Checkpoint, reason) {out[0].id}")
+
+
+def call_teammate(label: str, fn, check):
+    """Run a teammate function on the shared pool with a timeout and a return-type check.
+    Raises TeammateFailure (with a reason naming the module) instead of returning a bad value."""
+    fut = _POOL.submit(fn)
+    try:
+        out = fut.result(timeout=TEAMMATE_TIMEOUT_S)
+    except FutureTimeout:
+        fut.cancel()
+        raise TeammateFailure(f"{label} timed out after {TEAMMATE_TIMEOUT_S * 1000:.0f} ms") from None
+    except Exception as e:  # noqa: BLE001
+        raise TeammateFailure(f"{label} raised {type(e).__name__}: {e}") from None
+    ok, why = check(out)
+    if not ok:
+        raise TeammateFailure(f"{label} returned {why}")
+    return out
+
+
+def save_checkpoint_after_allow(ev: ActionEvent) -> str:
+    """Checkpoint state after an ALLOW. Never raises and never changes the decision."""
+    state = {"last_event_id": ev.id, "tool": ev.tool, "params": ev.params}
+    return _safe(lambda: call_teammate("recovery.save_checkpoint (M2)",
+                                       lambda: recovery.save_checkpoint(ev.task_id, state),
+                                       check_save_checkpoint_result)[1],
+                 lambda m: f"checkpoint not saved: {m}", "recovery")
 
 
 def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse:
@@ -67,22 +220,39 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
     rs = RiskScore(reason="not evaluated")
     approval_id = None
 
+    # Taint propagation: a call fed by a tainted provenance node is tainted, whatever the caller says.
+    tainted_inputs = [i for i, n in audit.get_nodes(req.inputs).items() if n["tainted"]]
+    if tainted_inputs and not ev.taint:
+        ev.taint = True
+        reasons.append(f"Taint inherited from tainted input(s) {tainted_inputs}.")
+
     def finish(decision: Decision, reason: str) -> ToolCallResponse:
         nonlocal approval_id
         ev.decision, ev.reason = decision, reason
         ev.risk_score, ev.risk_level = rs.score, rs.level
         if decision == Decision.CONTAIN:
-            _, r = _safe(lambda: containment.contain(ev, reason), lambda m: (None, m), "containment")
+            try:   # the decision stays CONTAIN (tool never runs) even if M3's contain() fails
+                _, r = call_teammate("containment.contain (M3)", lambda: containment.contain(ev, reason),
+                                     check_contain_result)
+            except TeammateFailure as f:
+                r = f"containment failed: {f}"
             ev.reason += f" | {r}"
         if decision == Decision.ESCALATE:
             approval_id = new_id("apr_")
             execute("INSERT INTO approvals (id, ts, event_id, task_id, expires_at) VALUES (?,?,?,?,?)",
                     (approval_id, ev.ts, ev.id, ev.task_id, ev.ts + APPROVAL_TTL_SECONDS))
+        ev.latency_ms = round((time.perf_counter() - t0) * 1000, 3)   # guard overhead, excludes the tool
         result = run_tool(ev.tool, ev.params) if decision == Decision.ALLOW else None
-        ev.reason += f" ({(time.perf_counter() - t0) * 1000:.1f} ms)"
+        if reasons and reasons[0].startswith("Taint inherited") and reasons[0] not in ev.reason:
+            ev.reason += f" | {reasons[0]}"
+        ev.reason += f" ({ev.latency_ms:.1f} ms)"
         audit.log_decision(ev)
+        if decision == Decision.ALLOW:
+            save_checkpoint_after_allow(ev)
+        output_node_id = record_provenance(ev, result)
         return ToolCallResponse(event_id=ev.id, decision=decision, reason=ev.reason, risk=rs,
-                                intent_result=ev.intent_result, approval_id=approval_id, result=result)
+                                intent_result=ev.intent_result, approval_id=approval_id, result=result,
+                                output_node_id=output_node_id)
 
     # 0. unknown tool
     if req.tool not in TOOLS:
@@ -93,29 +263,34 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
     if not ok:
         return finish(Decision.BLOCK, why)
 
-    # 2. agent already quarantined?
-    contained, why = _safe(lambda: containment.is_contained(req.agent_id), lambda m: (False, m), "containment")
-    if contained:
-        return finish(Decision.BLOCK, why)
+    try:
+        # 2. agent already quarantined? (M3)
+        contained, why = call_teammate("containment.is_contained (M3)",
+                                       lambda: containment.is_contained(req.agent_id), check_is_contained_result)
+        if contained:
+            return finish(Decision.BLOCK, why)
 
-    # 3. intent
-    ev.intent_result, intent_reason = verify_intent(req.task_id, {"tool": req.tool, "params": req.params})
-    reasons.append(f"Intent {ev.intent_result.value}: {intent_reason}")
+        # 3. intent
+        ev.intent_result, intent_reason = verify_intent(req.task_id, {"tool": req.tool, "params": req.params})
+        reasons.append(f"Intent {ev.intent_result.value}: {intent_reason}")
 
-    # 4. canary (M3) - a touched canary is proof of compromise
-    hit, _, why = _safe(lambda: canary.check(ev), lambda m: (False, None, m), "canary")
-    if hit:
-        return finish(Decision.CONTAIN, f"{why}. " + " ".join(reasons))
+        # 4. canary (M3) - a touched canary is proof of compromise
+        hit, _, why = call_teammate("canary.check (M3)", lambda: canary.check(ev), check_canary_result)
+        if hit:
+            return finish(Decision.CONTAIN, f"{why}. " + " ".join(reasons))
 
-    # 5. risk + chains (M2)
-    history = audit.query_events(task_id=req.task_id, limit=50)
-    rs = _safe(lambda: risk.score(ev, {"intent_result": ev.intent_result,
-                                       "intent_reason": intent_reason, "history": history}),
-               lambda m: RiskScore(score=100, level=RiskLevel.CRITICAL, reason=m), "risk")
-    reasons.append(f"Risk {rs.level.value} ({rs.score:.0f}): {rs.reason}")
-    is_chain, why = _safe(lambda: chains.detect_chain(req.task_id, ev, history), lambda m: (False, m), "chains")
-    if is_chain:
-        return finish(Decision.CONTAIN, f"Attack chain detected: {why}. " + " ".join(reasons))
+        # 5. risk + chains (M2)
+        history = audit.query_events(task_id=req.task_id, limit=50)
+        context = {"intent_result": ev.intent_result, "intent_reason": intent_reason, "history": history}
+        rs = call_teammate("risk.score (M2)", lambda: risk.score(ev, context), check_risk_result)
+        reasons.append(f"Risk {rs.level.value} ({rs.score:.0f}): {rs.reason}")
+        is_chain, why = call_teammate("chains.detect_chain (M2)",
+                                      lambda: chains.detect_chain(req.task_id, ev, history), check_chain_result)
+        if is_chain:
+            return finish(Decision.CONTAIN, f"Attack chain detected: {why}. " + " ".join(reasons))
+    except TeammateFailure as f:
+        rs = RiskScore(score=100, level=RiskLevel.CRITICAL, reason=f"Fail closed: {f}")
+        return finish(Decision.BLOCK, f"Fail closed: {f}. " + " ".join(reasons))
 
     # 6. policy floor (checked before the risk-based decision; risk.py cannot loosen it)
     msg = " ".join(reasons)

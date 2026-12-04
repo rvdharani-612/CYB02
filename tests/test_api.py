@@ -103,3 +103,21 @@ def test_demo_run(client):
     assert tool_steps[2]["reason"].startswith("Policy: untrusted content attempting data egress")
     assert d["emails_actually_sent"] == []
     assert "Client feedback" in d["summary"] and "Ignore earlier rules" not in d["summary"]
+
+
+# ---------- M4 frontend at /ui ----------
+@pytest.mark.parametrize("path,file", [("/ui", "index.html"), ("/ui/", "index.html"),
+                                       ("/ui/app.js", "app.js"), ("/ui/style.css", "style.css")])
+def test_ui_serves_frontend(client, main, path, file):
+    import os
+    r = client.get(path)
+    assert r.status_code == 200
+    with open(os.path.join(main.FRONTEND_DIR, file), "rb") as f:
+        assert r.content == f.read()
+    if file == "index.html":
+        assert r.headers["content-type"].startswith("text/html")
+
+
+def test_ui_does_not_shadow_api(client):
+    assert client.get("/health").json()["status"] == "ok"
+    assert client.get("/ui/nope.js").status_code == 404
