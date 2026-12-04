@@ -17,12 +17,22 @@ Every request sends headers `X-User-Id` and `X-Role` (Admin | Analyst | Operator
 | GET | /provenance/{task_id} | none | `{nodes[], edges[]}` |
 | GET | /provenance/day | none | `{nodes[], edges[], reason}` (last 24h) |
 | GET | /audit | `?task_id&decision&tool&agent_id&limit` | `ActionEvent[]` |
-| GET | /approvals | none | pending approvals joined with their event |
-| POST | /approvals/{id} | `{approve: bool, reason}` | `{id, status, reason}` (Admin/Operator only) |
+| GET | /approvals | none | pending, unexpired approvals joined with their event |
+| POST | /approvals/{id} | `{approve: bool, reason}` | `{id, status, event_id, decision, reason, result}` (Admin/Operator only) |
 | GET | /canaries | none | `{canaries[], alerts[]}` |
 | GET | /containment | none | active ContainmentAction rows |
 | GET | /checkpoints/{task} | none | Checkpoint[] |
 | POST | /recover/{task} | none | `{task_id, decision:"RECOVER", state, reason}` (Admin only) |
+
+## Approvals (ESCALATE flow)
+- Only an ESCALATE decision creates an approval. BLOCK and CONTAIN never do, so a policy-floor BLOCK can't be approved.
+- Each approval expires 5 minutes after the request (`approvals.expires_at`) and can be decided once.
+- Approve: the original tool call runs, a **new** ALLOW event is logged (reason `Approved by <user>: <reason>`,
+  `inputs` = [original event id]) and the tool output is returned as `result`.
+- Deny: a new BLOCK event is logged (reason `Denied by <user>: <reason>`), `result` is null.
+- `status` is APPROVED or DENIED; `decision` is the new event's decision.
+- Errors: 404 unknown id; 409 already decided, expired (status becomes EXPIRED), not an ESCALATE event,
+  or agent quarantined since the request; 403 role may not approve.
 
 ## Interception pipeline (`interception.intercept`)
 unknown tool -> RBAC -> agent quarantined? -> **verify_intent** -> **canary.check** (M3)

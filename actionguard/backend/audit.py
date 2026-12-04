@@ -17,6 +17,11 @@ def log_decision(event: ActionEvent) -> str:
     return f"Logged {event.decision.value} for {event.tool} ({event.id})"
 
 
+def get_event(event_id: str) -> Optional[dict]:
+    r = rows("SELECT * FROM events WHERE id=?", (event_id,))
+    return _decode(r[0]) if r else None
+
+
 def _decode(r: dict) -> dict:
     r["params"] = json.loads(r["params"] or "{}")
     r["inputs"] = json.loads(r["inputs"] or "[]")

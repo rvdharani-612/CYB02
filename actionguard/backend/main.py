@@ -10,8 +10,8 @@ import audit, canary, containment, recovery
 from db import execute, init_db, rows
 from intent import anchor_intent
 from interception import intercept
-from mocks import OUTBOX, run_mock_agent
-from models import (ApprovalDecision, Role, TaskStartRequest, TaskStartResponse,
+from mocks import OUTBOX, run_mock_agent, run_tool
+from models import (ActionEvent, ApprovalDecision, Decision, Role, TaskStartRequest, TaskStartResponse,
                     ToolCallRequest, ToolCallResponse, new_id)
 
 # ---------------- RBAC middleware (headers: X-User-Id, X-Role) ----------------
@@ -110,18 +110,61 @@ def get_approvals(c: Caller = Depends(get_caller)):
     require(c, CAN_VIEW, "view approvals")
     return rows("""SELECT a.*, e.tool, e.params, e.reason AS event_reason, e.risk_level
                    FROM approvals a JOIN events e ON e.id=a.event_id
-                   WHERE a.status='PENDING' ORDER BY a.ts DESC""")
+                   WHERE a.status='PENDING' AND a.expires_at > ? ORDER BY a.ts DESC""", (time.time(),))
 
 
 @app.post("/approvals/{approval_id}")
 def decide_approval(approval_id: str, body: ApprovalDecision, c: Caller = Depends(get_caller)):
+    """Approve -> run the original tool call and log a new ALLOW event.
+    Deny -> log a new BLOCK event. Each approval can be decided once, within its TTL,
+    and only for an event the guard itself ESCALATEd (never a BLOCK / CONTAIN)."""
     require(c, CAN_APPROVE, "approve actions")
-    if not rows("SELECT id FROM approvals WHERE id=? AND status='PENDING'", (approval_id,)):
-        raise HTTPException(404, "No pending approval with that id")
+    found = rows("SELECT * FROM approvals WHERE id=?", (approval_id,))
+    if not found:
+        raise HTTPException(404, f"No approval with id '{approval_id}'.")
+    apr = found[0]
+    if apr["status"] != "PENDING":
+        raise HTTPException(409, f"Approval {approval_id} was already decided: {apr['status']}"
+                                 + (f" by {apr['reviewer']}." if apr["reviewer"] else "."))
+
+    original = audit.get_event(apr["event_id"])
+    if original is None or original["decision"] != Decision.ESCALATE.value:
+        got = original["decision"] if original else "missing"
+        raise HTTPException(409, f"Approval {approval_id} refers to an event with decision {got}; "
+                                 f"only ESCALATE events can be approved.")
+
+    now = time.time()
+    if apr["expires_at"] is None or now >= apr["expires_at"]:
+        execute("UPDATE approvals SET status='EXPIRED', decided_ts=? WHERE id=? AND status='PENDING'",
+                (now, approval_id))
+        raise HTTPException(409, f"Approval {approval_id} expired; it had to be decided within "
+                                 f"5 minutes of the request. Re-run the tool call to get a new one.")
+
+    if body.approve:
+        contained, why = containment.is_contained(original["agent_id"])
+        if contained:
+            raise HTTPException(409, f"Cannot approve: {why}.")
+
+    # Claim the approval atomically so two reviewers can't both decide it.
     status = "APPROVED" if body.approve else "DENIED"
-    execute("UPDATE approvals SET status=?, reviewer=?, reason=?, decided_ts=? WHERE id=?",
-            (status, c.user_id, body.reason, time.time(), approval_id))
-    return {"id": approval_id, "status": status, "reason": f"{status} by {c.user_id}: {body.reason}"}
+    claimed = execute("""UPDATE approvals SET status=?, reviewer=?, reason=?, decided_ts=?
+                         WHERE id=? AND status='PENDING' AND expires_at > ?""",
+                      (status, c.user_id, body.reason, now, approval_id, now))
+    if not claimed:
+        raise HTTPException(409, f"Approval {approval_id} was decided by someone else or expired.")
+
+    verb = "Approved" if body.approve else "Denied"
+    ev = ActionEvent(task_id=original["task_id"], agent_id=original["agent_id"], user_id=original["user_id"],
+                     tool=original["tool"], params=original["params"], inputs=[original["id"]],
+                     provenance_ref=original["provenance_ref"], taint=original["taint"],
+                     risk_score=original["risk_score"], risk_level=original["risk_level"],
+                     intent_result=original["intent_result"],
+                     decision=Decision.ALLOW if body.approve else Decision.BLOCK,
+                     reason=f"{verb} by {c.user_id}: {body.reason} (approval {approval_id})")
+    result = run_tool(ev.tool, ev.params) if body.approve else None
+    audit.log_decision(ev)
+    return {"id": approval_id, "status": status, "event_id": ev.id, "decision": ev.decision.value,
+            "reason": ev.reason, "result": result}
 
 
 # ---------- M3 surfaces ----------

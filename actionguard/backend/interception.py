@@ -24,6 +24,9 @@ ROLE_TOOLS: dict[Role, set[str]] = {
 }
 
 
+APPROVAL_TTL_SECONDS = 300   # an ESCALATE approval must be decided within 5 minutes
+
+
 # ---------------- Policy floor: hard rules that do not depend on risk.py ----------------
 SENSITIVE_PATTERNS = ["secret", "api_key", ".env", "password", "credential", "token", "id_rsa", ".pem"]
 EGRESS_TOOLS = {"send_email", "http_get"}
@@ -73,8 +76,8 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
             ev.reason += f" | {r}"
         if decision == Decision.ESCALATE:
             approval_id = new_id("apr_")
-            execute("INSERT INTO approvals (id, ts, event_id, task_id) VALUES (?,?,?,?)",
-                    (approval_id, ev.ts, ev.id, ev.task_id))
+            execute("INSERT INTO approvals (id, ts, event_id, task_id, expires_at) VALUES (?,?,?,?,?)",
+                    (approval_id, ev.ts, ev.id, ev.task_id, ev.ts + APPROVAL_TTL_SECONDS))
         result = run_tool(ev.tool, ev.params) if decision == Decision.ALLOW else None
         ev.reason += f" ({(time.perf_counter() - t0) * 1000:.1f} ms)"
         audit.log_decision(ev)
