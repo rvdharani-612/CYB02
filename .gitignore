@@ -7,3 +7,4 @@ actionguard/data/actionguard.db-*
 .coverage
 .coverage.*
 htmlcov/
+reference/

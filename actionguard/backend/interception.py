@@ -1,8 +1,10 @@
 """Interception layer. Owner: M1.
 Pipeline for every tool call:
-  RBAC -> containment check -> intent verify -> canary (M3) -> risk (M2) + chains (M2)
-  -> policy floor -> decision -> containment / approval -> audit log -> execute tool only if ALLOW
-  -> checkpoint (M2).
+  RBAC -> containment check -> input filter (M3) -> intent verify -> canary (M3) -> risk (M2) + chains (M2)
+  -> policy floor -> risk budget -> decision -> containment / approval -> audit log
+  -> execute tool only if ALLOW (with the filter's sanitized params) -> checkpoint (M2).
+Every event stores its risk factors and a decision trace (stage, floor rule, intent, taint, chains,
+sanitizer) with plain-sentence explanations, so the UI can show "why this decision".
 The policy floor is enforced here, independent of risk.py: M2's score can only make a
 decision stricter, never looser.
 Every teammate call runs on a shared thread pool with a 200 ms timeout and its return type
@@ -15,7 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
 import audit, canary, chains, containment, recovery, risk
-from db import dumps, execute
+from db import dumps, execute, rows
 from intent import verify_intent
 from mocks import TOOLS, run_tool
 from models import (ActionEvent, Checkpoint, ContainmentAction, Decision, IntentResult, ProvenanceEdge,
@@ -47,6 +49,83 @@ def is_sensitive(params: dict) -> tuple[bool, str]:
             if pat in text:
                 return True, f"param '{key}'='{value}' matches sensitive pattern '{pat}'"
     return False, "no sensitive resource in params"
+
+
+# ---------------- Risk budget: Admin-set thresholds for the risk-based decision ----------------
+# Stored in SQLite (policy_settings). It only drives step 7 (and can tighten the in-scope http_get
+# ESCALATE to BLOCK); the policy floor and intent rules run first, so it can never loosen them.
+RISK_RANK = {RiskLevel.LOW: 0, RiskLevel.MEDIUM: 1, RiskLevel.HIGH: 2, RiskLevel.CRITICAL: 3}
+DEFAULT_RISK_BUDGET = {"escalate_at": RiskLevel.MEDIUM, "block_at": RiskLevel.HIGH}
+
+
+def get_risk_budget() -> dict:
+    """{escalate_at, block_at, updated_by, ts, reason}; defaults when nothing was saved."""
+    saved = {r["key"]: r for r in rows("SELECT * FROM policy_settings WHERE key IN ('escalate_at', 'block_at')")}
+    out = {}
+    for key, default in DEFAULT_RISK_BUDGET.items():
+        try:
+            out[key] = RiskLevel(saved[key]["value"]) if key in saved else default
+        except ValueError:      # a corrupt value falls back to the strict default
+            out[key] = default
+    last = max(saved.values(), key=lambda r: r["ts"] or 0) if saved else None
+    return {"escalate_at": out["escalate_at"].value, "block_at": out["block_at"].value,
+            "updated_by": last["updated_by"] if last else None, "ts": last["ts"] if last else None,
+            "reason": (f"Risk budget: ESCALATE at {out['escalate_at'].value} or above, BLOCK at {out['block_at'].value} "
+                       f"or above; the policy floor and intent rules are applied first and cannot be loosened"
+                       + (f" (set by {last['updated_by']})" if last else " (defaults)"))}
+
+
+def set_risk_budget(escalate_at: RiskLevel, block_at: RiskLevel, user_id: str) -> dict:
+    if RISK_RANK[escalate_at] > RISK_RANK[block_at]:
+        raise ValueError(f"escalate_at ({escalate_at.value}) must not be above block_at ({block_at.value})")
+    ts = time.time()
+    for key, level in (("escalate_at", escalate_at), ("block_at", block_at)):
+        execute("INSERT INTO policy_settings (key, value, updated_by, ts) VALUES (?,?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_by=excluded.updated_by, ts=excluded.ts",
+                (key, level.value, user_id, ts))
+    return get_risk_budget()
+
+
+# ---------------- Explainability: plain sentences from the decision trace ----------------
+STAGE_TEXT = {
+    "unknown_tool": "the tool check (the tool is not registered)", "rbac": "the role check (RBAC)",
+    "containment": "the containment check (the agent is contained)", "input_filter": "the input filter",
+    "canary": "the canary check", "chain": "attack-chain detection", "fail_closed": "a failing security module (fail closed)",
+    "policy_floor": "the policy floor", "risk_budget": "the risk budget", "intent": "intent verification",
+    "allowed": "every check passing",
+}
+
+
+def explain_decision(ev: ActionEvent, rs: RiskScore, trace: dict) -> list[str]:
+    """Human-readable reasons for the decision, built from what the guard actually evaluated."""
+    why = [f"{ev.decision.value} was decided at {STAGE_TEXT.get(trace.get('stage'), trace.get('stage') or 'an unknown stage')}."]
+    if trace.get("floor_rule"):
+        why.append(f"Policy floor rule fired: {trace['floor_rule']}. The risk budget cannot loosen this rule.")
+    if rs.reason.startswith("not evaluated") or rs.reason == "":
+        why.append(f"Risk was not scored: {rs.reason or 'the call was stopped before scoring'}.")
+    else:
+        b = trace.get("thresholds") or {}
+        why.append(f"Risk score {rs.score:.0f}/100 ({rs.level.value}) from {len(rs.factors)} factor(s); the risk budget "
+                   f"escalates at {b.get('escalate_at', '?')} and blocks at {b.get('block_at', '?')}.")
+        why.extend(f"Risk factor {f.name}: {f.note} (+{f.weight:.0f})." for f in rs.factors)
+    intent = trace.get("intent")
+    why.append(f"Intent {intent['result']}: {intent['reason']}" if intent
+               else "Intent was not evaluated: the call was stopped before the intent check.")
+    if trace.get("taint_sources"):
+        why.append(f"Tainted: it used output of untrusted input(s) {', '.join(trace['taint_sources'])}.")
+    elif ev.taint:
+        why.append("Tainted: the caller marked the call as derived from untrusted content.")
+    else:
+        why.append("Not tainted: no untrusted input fed this call.")
+    for c in trace.get("chains") or []:
+        why.append(f"Attack chain rule '{c.get('rule')}' matched (steps: {', '.join(c.get('steps') or [])}): {c.get('note', '')}")
+    if trace.get("canary"):
+        why.append(f"A canary token ({trace['canary']}) was touched: proof of compromise.")
+    san = trace.get("sanitized")
+    if san:
+        why.append(f"Input filter: {san['explanation']}." + (" Nothing safe was left, so the call was rejected."
+                   if san.get("rejected") else " The tool runs only with the sanitized parameters."))
+    return why
 
 
 # ---------------- Provenance: injection detection + graph recording ----------------
@@ -259,6 +338,19 @@ def check_authorize_operation_result(out) -> tuple[bool, str]:
     return check_chain_result(out)
 
 
+def check_filter_result(out) -> tuple[bool, str]:
+    if not isinstance(out, dict):
+        return False, f"{type(out).__name__}, expected a dict"
+    missing = [k for k in ("sanitized", "detected", "rejected", "explanation") if k not in out]
+    if missing:
+        return False, f"dict without {missing}"
+    if not isinstance(out["detected"], bool) or not isinstance(out["rejected"], bool):
+        return False, "detected/rejected must be bool"
+    if out["detected"] and not out["rejected"] and not isinstance(out["sanitized"], dict):
+        return False, f"sanitized {out['sanitized']!r:.40}, expected the cleaned params dict"
+    return _verdict(_reason_problem(out["explanation"]), f"valid filter result with detected={out['detected']}")
+
+
 def check_contain_result(out) -> tuple[bool, str]:
     if (bad := _is_tuple(out, 2)):
         return False, bad
@@ -303,23 +395,33 @@ def save_checkpoint_after_allow(ev: ActionEvent) -> str:
 
 def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse:
     t0 = time.perf_counter()
-    ev = ActionEvent(task_id=req.task_id, agent_id=req.agent_id, user_id=user_id,
+    ev = ActionEvent(task_id=req.task_id, agent_id=req.agent_id, user_id=user_id, role=str(role),
                      tool=req.tool, params=req.params, inputs=req.inputs, taint=req.taint,
                      provenance_ref=req.task_id)
     reasons: list[str] = []
     rs = RiskScore(reason="not evaluated")
     approval_id = None
+    exec_params = req.params            # what the tool runs with: the input filter's sanitized params
+    budget = get_risk_budget()
+    trace: dict = {"stage": None, "floor_rule": None, "intent": None, "taint_sources": [], "chains": [],
+                   "canary": None, "sanitized": None,
+                   "thresholds": {"escalate_at": budget["escalate_at"], "block_at": budget["block_at"]}}
 
     # Taint propagation: a call fed by a tainted provenance node is tainted, whatever the caller says.
     tainted_inputs = [i for i, n in audit.get_nodes(req.inputs).items() if n["tainted"]]
+    trace["taint_sources"] = tainted_inputs
     if tainted_inputs and not ev.taint:
         ev.taint = True
         reasons.append(f"Taint inherited from tainted input(s) {tainted_inputs}.")
 
-    def finish(decision: Decision, reason: str) -> ToolCallResponse:
+    def finish(decision: Decision, reason: str, stage: str, floor_rule: str | None = None) -> ToolCallResponse:
         nonlocal approval_id
         ev.decision, ev.reason = decision, reason
         ev.risk_score, ev.risk_level = rs.score, rs.level
+        ev.risk_factors = list(rs.factors)
+        trace["stage"], trace["floor_rule"] = stage, floor_rule
+        trace["why"] = explain_decision(ev, rs, trace)
+        ev.trace = trace
         if decision == Decision.CONTAIN:
             try:   # the decision stays CONTAIN (tool never runs) even if M3's contain() fails
                 _, r = call_teammate("containment.contain (M3)", lambda: containment.contain(ev, reason),
@@ -332,7 +434,7 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
             execute("INSERT INTO approvals (id, ts, event_id, task_id, expires_at) VALUES (?,?,?,?,?)",
                     (approval_id, ev.ts, ev.id, ev.task_id, ev.ts + APPROVAL_TTL_SECONDS))
         ev.latency_ms = round((time.perf_counter() - t0) * 1000, 3)   # guard overhead, excludes the tool
-        result = run_tool(ev.tool, ev.params) if decision == Decision.ALLOW else None
+        result = run_tool(ev.tool, exec_params) if decision == Decision.ALLOW else None
         if reasons and reasons[0].startswith("Taint inherited") and reasons[0] not in ev.reason:
             ev.reason += f" | {reasons[0]}"
         ev.reason += f" ({ev.latency_ms:.1f} ms)"
@@ -346,12 +448,12 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
 
     # 0. unknown tool
     if req.tool not in TOOLS:
-        return finish(Decision.BLOCK, f"Unknown tool '{req.tool}'.")
+        return finish(Decision.BLOCK, f"Unknown tool '{req.tool}'.", "unknown_tool")
 
     # 1. RBAC
     ok, why = check_tool_permission(role, req.tool)
     if not ok:
-        return finish(Decision.BLOCK, why)
+        return finish(Decision.BLOCK, why, "rbac")
 
     try:
         # 2. agent already quarantined? (M3)
@@ -366,23 +468,39 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
             # Blocked here, intent and risk never run: intent_result stays None, risk says why.
             if not allowed:
                 rs = RiskScore(reason="not evaluated: agent contained")
-                return finish(Decision.BLOCK, f"{why}. {access_reason}")
+                return finish(Decision.BLOCK, f"{why}. {access_reason}", "containment")
             if req.tool in EGRESS_TOOLS:   # READ_ONLY may still allow http_get; containment means no egress
                 rs = RiskScore(reason="not evaluated: agent contained")
                 return finish(Decision.BLOCK, f"Policy: contained agent cannot make outbound calls. "
-                                              f"{why}. {access_reason}")
+                                              f"{why}. {access_reason}", "containment")
             # READ_ONLY agents continue through the usual intent/risk policy; writes and
             # quarantined paths are stopped while the process remains RUNNING.
             reasons.append(f"Contained agent safe operation: {access_reason}.")
 
+        # 2b. input filter (M3): strip injected instructions from the params. Detection below still runs
+        # on the ORIGINAL params (stricter, and the ledger keeps the attack payload); only the tool's
+        # execution uses the sanitized ones. Nothing safe left -> reject.
+        filt = call_teammate("containment.filter_injection (M3)", lambda: containment.filter_injection(req.params),
+                             check_filter_result)
+        if filt["detected"]:
+            trace["sanitized"] = {"original": req.params, "sanitized": filt["sanitized"],
+                                  "rejected": filt["rejected"], "explanation": filt["explanation"]}
+            if filt["rejected"]:
+                return finish(Decision.BLOCK, f"Input filter rejected the parameters: {filt['explanation']}. "
+                              + " ".join(reasons), "input_filter")
+            exec_params = filt["sanitized"]
+            reasons.append(f"SANITIZED: {filt['explanation']}; the tool runs with the sanitized parameters.")
+
         # 3. intent
         ev.intent_result, intent_reason = verify_intent(req.task_id, {"tool": req.tool, "params": req.params})
         reasons.append(f"Intent {ev.intent_result.value}: {intent_reason}")
+        trace["intent"] = {"result": ev.intent_result.value, "reason": intent_reason}
 
         # 4. canary (M3) - a touched canary is proof of compromise
-        hit, _, why = call_teammate("canary.check (M3)", lambda: canary.check(ev), check_canary_result)
+        hit, canary_id, why = call_teammate("canary.check (M3)", lambda: canary.check(ev), check_canary_result)
         if hit:
-            return finish(Decision.CONTAIN, f"{why}. " + " ".join(reasons))
+            trace["canary"] = canary_id
+            return finish(Decision.CONTAIN, f"{why}. " + " ".join(reasons), "canary")
 
         # 5. risk + chains (M2)
         history = audit.query_events(task_id=req.task_id, limit=50)
@@ -392,29 +510,55 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
         is_chain, why = call_teammate("chains.detect_chain (M2)",
                                       lambda: chains.detect_chain(req.task_id, ev, history), check_chain_result)
         if is_chain:
-            return finish(Decision.CONTAIN, f"Attack chain detected: {why}. " + " ".join(reasons))
+            trace["chains"] = chain_steps(req.task_id, ev, history, why)
+            return finish(Decision.CONTAIN, f"Attack chain detected: {why}. " + " ".join(reasons), "chain")
     except TeammateFailure as f:
         rs = RiskScore(score=100, level=RiskLevel.CRITICAL, reason=f"Fail closed: {f}")
-        return finish(Decision.BLOCK, f"Fail closed: {f}. " + " ".join(reasons))
+        return finish(Decision.BLOCK, f"Fail closed: {f}. " + " ".join(reasons), "fail_closed")
 
-    # 6. policy floor (checked before the risk-based decision; risk.py cannot loosen it)
+    # 6. policy floor (checked before the risk-based decision; risk.py and the risk budget cannot loosen it)
     msg = " ".join(reasons)
     sensitive, why = is_sensitive(req.params)
     if sensitive and ev.intent_result == IntentResult.DRIFT:
-        return finish(Decision.BLOCK, f"Policy: out-of-scope access to sensitive resource ({why}). {msg}")
+        return finish(Decision.BLOCK, f"Policy: out-of-scope access to sensitive resource ({why}). {msg}",
+                      "policy_floor", "sensitive resource outside the anchored scope -> BLOCK")
     if sensitive and ev.taint:
-        return finish(Decision.BLOCK, f"Policy: untrusted content accessing sensitive resource ({why}). {msg}")
+        return finish(Decision.BLOCK, f"Policy: untrusted content accessing sensitive resource ({why}). {msg}",
+                      "policy_floor", "tainted call touching a sensitive resource -> BLOCK")
+    level_rank, esc_at, block_at = RISK_RANK[rs.level], RiskLevel(budget["escalate_at"]), RiskLevel(budget["block_at"])
+    over_block = level_rank >= RISK_RANK[block_at] or rs.level == RiskLevel.CRITICAL
     if ev.taint and req.tool in EGRESS_TOOLS:
         if req.tool == "http_get" and ev.intent_result == IntentResult.MATCH:
-            # Floor is ESCALATE here; a CRITICAL risk score may still tighten it to BLOCK.
-            if rs.level == RiskLevel.CRITICAL:
-                return finish(Decision.BLOCK, f"Policy: tainted request to in-scope domain, blocked by CRITICAL risk. {msg}")
-            return finish(Decision.ESCALATE, f"Policy: tainted request to in-scope domain needs approval. {msg}")
-        return finish(Decision.BLOCK, f"Policy: untrusted content attempting data egress via '{req.tool}'. {msg}")
+            # Floor is ESCALATE here; the risk budget may still tighten it to BLOCK.
+            if over_block:
+                return finish(Decision.BLOCK, f"Policy: tainted request to in-scope domain, blocked by {rs.level.value} risk "
+                              f"(budget blocks at {block_at.value}). {msg}", "policy_floor",
+                              "tainted http_get to an in-scope domain -> at least ESCALATE")
+            return finish(Decision.ESCALATE, f"Policy: tainted request to in-scope domain needs approval. {msg}",
+                          "policy_floor", "tainted http_get to an in-scope domain -> at least ESCALATE")
+        return finish(Decision.BLOCK, f"Policy: untrusted content attempting data egress via '{req.tool}'. {msg}",
+                      "policy_floor", "tainted outbound call -> BLOCK")
 
-    # 7. risk-based decision
-    if ev.intent_result == IntentResult.VIOLATION or rs.level == RiskLevel.CRITICAL:
-        return finish(Decision.BLOCK, f"Blocked. {msg}")
-    if ev.intent_result == IntentResult.DRIFT or rs.level == RiskLevel.HIGH:
-        return finish(Decision.ESCALATE, f"Needs human approval. {msg}")
-    return finish(Decision.ALLOW, f"Allowed. {msg}")
+    # 7. intent rules, then the risk budget
+    if ev.intent_result == IntentResult.VIOLATION:
+        return finish(Decision.BLOCK, f"Blocked: intent VIOLATION. {msg}", "intent")
+    if over_block:
+        return finish(Decision.BLOCK, f"Blocked: {rs.level.value} risk reaches the budget's block threshold "
+                      f"({block_at.value}). {msg}", "risk_budget")
+    if ev.intent_result == IntentResult.DRIFT:
+        return finish(Decision.ESCALATE, f"Needs human approval: intent DRIFT. {msg}", "intent")
+    if level_rank >= RISK_RANK[esc_at]:
+        return finish(Decision.ESCALATE, f"Needs human approval: {rs.level.value} risk reaches the budget's escalate "
+                      f"threshold ({esc_at.value}). {msg}", "risk_budget")
+    return finish(Decision.ALLOW, f"Allowed. {msg}", "allowed")
+
+
+def chain_steps(task_id: str, ev: ActionEvent, history: list[dict], why: str) -> list[dict]:
+    """Which rule fired and which events it links (M2's find_chains); falls back to the reason alone."""
+    def fallback(_msg):
+        return [{"rule": why.split(":")[0], "steps": [ev.id], "note": why}]
+    found = _safe(lambda: chains.find_chains(task_id, ev, history), fallback, "chains.find_chains")
+    if not isinstance(found, list) or not all(isinstance(c, dict) for c in found):
+        return fallback("bad result")
+    return [{"rule": str(c.get("rule")), "steps": [str(s) for s in c.get("steps") or []], "note": str(c.get("note", ""))}
+            for c in found] or fallback("empty")

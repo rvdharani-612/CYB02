@@ -1,99 +1,820 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ActionGuard Dashboard</title>
-    <link rel="stylesheet" href="style.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ActionGuard: Runtime Security Firewall for Autonomous AI Agents</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23FFFFFF'/%3E%3Cpath d='M16 2.8 27.4 9.4v13.2L16 29.2 4.6 22.6V9.4z' fill='none' stroke='%230B0F14' stroke-width='2.4' stroke-linejoin='round'/%3E%3Cpath d='M1 16H13' stroke='%233D5A80' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpath d='M19 16h12' stroke='%233D5A80' stroke-width='2.4' stroke-dasharray='2.2 2.6'/%3E%3Crect x='13.6' y='9' width='4.8' height='14' rx='1.2' fill='%233D5A80'/%3E%3C/svg%3E">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <script>
+    // One palette: every colour name maps to a CSS variable defined once in style.css.
+    // Guarded: the page still works (unstyled) if the CDN is unreachable.
+    (function () {
+      var v = function (name) { return 'rgb(var(--' + name + ') / <alpha-value>)'; };
+      var status = function (name) { return { DEFAULT: v(name), text: v(name + '-text'), tint: v(name + '-tint'), line: v(name + '-line') }; };
+      if (window.tailwind) tailwind.config = {
+        theme: {
+          extend: {
+            fontFamily: { sans: ['Inter', 'system-ui', 'sans-serif'], mono: ['JetBrains Mono', 'monospace'] },
+            colors: {
+              ink: v('ink'), canvas: v('canvas'),
+              brand: { DEFAULT: v('brand'), 2: v('brand-2'), tint: v('brand-tint'), line: v('brand-line'), soft: v('brand-soft') },
+              danger: status('danger'), high: status('high'), caution: status('caution'), ok: status('ok')
+            }
+          }
+        }
+      };
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
 </head>
-<body>
-    <a class="skip-link" href="#content">Skip to main content</a>
+<body class="min-h-screen flex flex-col bg-canvas text-ink">
 
-    <header>
-        <h1><span aria-hidden="true">🛡️</span> ActionGuard</h1>
-        <p>AI Agent Security &amp; Governance</p>
-    </header>
+  <a class="skip-link" href="#content">Skip to main content</a>
+  <div id="decision-announcer" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
 
-    <!-- Screen readers hear new BLOCK / CONTAIN decisions here; status messages (approvals) go to the polite region. -->
-    <div id="decision-announcer" class="visually-hidden" aria-live="assertive" aria-atomic="true"></div>
-    <div id="status-message" class="status-message" role="status" aria-live="polite"></div>
-
-    <nav aria-label="Dashboard sections">
-        <div id="tabs" role="tablist" aria-label="Dashboard sections">
-            <button type="button" class="tab-btn active" role="tab" id="tabbtn-provenance" aria-controls="tab-provenance" aria-selected="true" data-tab="provenance">Provenance</button>
-            <button type="button" class="tab-btn" role="tab" id="tabbtn-audit" aria-controls="tab-audit" aria-selected="false" tabindex="-1" data-tab="audit">Audit Log</button>
-            <button type="button" class="tab-btn" role="tab" id="tabbtn-approvals" aria-controls="tab-approvals" aria-selected="false" tabindex="-1" data-tab="approvals">Approvals</button>
-            <button type="button" class="tab-btn" role="tab" id="tabbtn-canaries" aria-controls="tab-canaries" aria-selected="false" tabindex="-1" data-tab="canaries">Canaries</button>
-            <button type="button" class="tab-btn" role="tab" id="tabbtn-containment" aria-controls="tab-containment" aria-selected="false" tabindex="-1" data-tab="containment">Containment</button>
-            <button type="button" class="tab-btn" role="tab" id="tabbtn-recovery" aria-controls="tab-recovery" aria-selected="false" tabindex="-1" data-tab="recovery">Recovery</button>
+  <!-- Top Navigation Bar (black) -->
+  <header class="sticky top-0 z-40 bg-ink text-white border-b border-black">
+    <div class="max-w-[1440px] mx-auto px-4 h-14 flex items-center gap-3">
+      <!-- Left: hexagonal circuit-gate logo + brand -->
+      <div class="flex items-center gap-2.5 shrink-0">
+        <span class="w-8 h-8 rounded-lg bg-white flex items-center justify-center" aria-hidden="true">
+          <svg viewBox="0 0 32 32" class="w-6 h-6" focusable="false">
+            <path d="M16 2.8 27.4 9.4v13.2L16 29.2 4.6 22.6V9.4z" fill="none" style="stroke: rgb(var(--ink))" stroke-width="2.4" stroke-linejoin="round"/>
+            <path d="M1 16H13" style="stroke: rgb(var(--brand))" stroke-width="2.4" stroke-linecap="round"/>
+            <path d="M19 16h12" style="stroke: rgb(var(--brand))" stroke-width="2.4" stroke-dasharray="2.2 2.6"/>
+            <rect x="13.6" y="9" width="4.8" height="14" rx="1.2" style="fill: rgb(var(--brand))"/>
+          </svg>
+        </span>
+        <div class="leading-tight hidden xl:block">
+          <h1 class="font-bold text-white text-[15px] tracking-tight">ActionGuard</h1>
+          <p class="text-[11px] text-slate-400 hidden 2xl:block">Runtime Security Firewall for AI Agents</p>
         </div>
-    </nav>
+        <h1 class="sr-only xl:hidden">ActionGuard</h1>
+      </div>
 
-    <main id="content" tabindex="-1">
-        <!-- Provenance Tab -->
-        <section id="tab-provenance" class="tab-panel active" role="tabpanel" aria-labelledby="tabbtn-provenance" tabindex="0">
-            <div class="sub-tabs" role="tablist" aria-label="Provenance views">
-                <button type="button" class="sub-tab-btn active" role="tab" id="subtab-separate" aria-controls="prov-separate" aria-selected="true" data-subtab="separate">Separate Instructions Tracking</button>
-                <button type="button" class="sub-tab-btn" role="tab" id="subtab-correlate" aria-controls="prov-correlate" aria-selected="false" tabindex="-1" data-subtab="correlate">Correlate Independent Instructions</button>
+      <!-- Center: primary navigation tabs (scrolls with a fade only below 1024px) -->
+      <nav aria-label="Dashboard sections" class="nav-scroll flex-1 flex items-center">
+        <div id="main-tabs" role="tablist" aria-label="Dashboard sections" class="flex items-center gap-0.5 py-1"
+             data-on="bg-brand text-white font-semibold" data-off="text-slate-300 font-medium hover:text-white hover:bg-white/10">
+          <button type="button" role="tab" id="t-overview" aria-controls="p-overview" aria-selected="true" class="nav-tab px-2 xl:px-2.5 py-1.5 rounded-md text-[13px] whitespace-nowrap bg-brand text-white font-semibold">Overview</button>
+          <button type="button" role="tab" id="t-monitor" aria-controls="p-monitor" aria-selected="false" tabindex="-1" class="nav-tab px-2 xl:px-2.5 py-1.5 rounded-md text-[13px] whitespace-nowrap flex items-center gap-1.5 text-slate-300 font-medium hover:text-white hover:bg-white/10">
+            <span>Live Monitor</span>
+            <span id="live-tab-dot" class="w-1.5 h-1.5 rounded-full bg-ok" aria-hidden="true"></span>
+          </button>
+          <button type="button" role="tab" id="t-trail" aria-controls="p-trail" aria-selected="false" tabindex="-1" class="nav-tab px-2 xl:px-2.5 py-1.5 rounded-md text-[13px] whitespace-nowrap text-slate-300 font-medium hover:text-white hover:bg-white/10">Attack Trail</button>
+          <button type="button" role="tab" id="t-containment" aria-controls="p-containment" aria-selected="false" tabindex="-1" class="nav-tab px-2 xl:px-2.5 py-1.5 rounded-md text-[13px] whitespace-nowrap text-slate-300 font-medium hover:text-white hover:bg-white/10">Containment</button>
+          <button type="button" role="tab" id="t-approvals" aria-controls="p-approvals" aria-selected="false" tabindex="-1" class="nav-tab px-2 xl:px-2.5 py-1.5 rounded-md text-[13px] whitespace-nowrap flex items-center gap-1.5 text-slate-300 font-medium hover:text-white hover:bg-white/10">
+            <span>Approvals</span>
+            <span id="approvals-count" hidden class="px-1.5 text-[11px] font-semibold rounded-full bg-caution-tint text-caution-text border border-caution-line">0</span>
+          </button>
+          <button type="button" role="tab" id="t-tools" aria-controls="p-tools" aria-selected="false" tabindex="-1" class="nav-tab px-2 xl:px-2.5 py-1.5 rounded-md text-[13px] whitespace-nowrap text-slate-300 font-medium hover:text-white hover:bg-white/10">Tools</button>
+          <button type="button" role="tab" id="t-ledger" aria-controls="p-ledger" aria-selected="false" tabindex="-1" class="nav-tab px-2 xl:px-2.5 py-1.5 rounded-md text-[13px] whitespace-nowrap text-slate-300 font-medium hover:text-white hover:bg-white/10">Audit Logs</button>
+        </div>
+      </nav>
+
+      <!-- Right group: mode toggle, alerts, identity -->
+      <div class="flex items-center gap-2 shrink-0">
+        <div class="hidden sm:flex items-center bg-white/10 p-0.5 rounded-lg border border-white/15" role="group" aria-label="Firewall display mode" title="Display mode only: changes how this dashboard labels the firewall. The guard always enforces its decisions.">
+          <button type="button" id="mode-monitor-btn" aria-pressed="false" class="px-2 py-1 rounded-md text-xs font-medium text-slate-300">Monitor</button>
+          <button type="button" id="mode-enforce-btn" aria-pressed="true" class="px-2 py-1 rounded-md text-xs font-semibold bg-white text-ink">Enforce</button>
+        </div>
+
+        <div class="relative">
+          <button type="button" id="bell" aria-label="Security alerts" aria-expanded="false" aria-controls="notif-popover" class="relative p-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/10">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"/>
+            </svg>
+            <span id="bell-dot" hidden class="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-danger ring-2 ring-ink"></span>
+          </button>
+          <div id="notif-popover" hidden role="dialog" aria-labelledby="alerts-heading" class="absolute right-0 mt-2 w-80 bg-white text-ink rounded-xl border border-slate-200 shadow-lg z-50 overflow-hidden">
+            <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-slate-50">
+              <h2 id="alerts-heading" class="text-xs font-semibold text-slate-800 uppercase tracking-wider">Security Alerts (0)</h2>
+              <button type="button" id="alerts-inspect" class="text-[11px] text-brand font-medium hover:underline">Inspect Graph</button>
             </div>
-            <div id="prov-separate" class="sub-panel active" role="tabpanel" aria-labelledby="subtab-separate" tabindex="0">
-                <h2>Task Attack Path</h2>
-                <div id="graph-container" class="graph-box">Loading graph...</div>
+            <ul id="alerts-list" class="divide-y divide-slate-100 max-h-72 overflow-y-auto"></ul>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2 pl-2 border-l border-white/15">
+          <div id="avatar" class="w-7 h-7 rounded-full bg-brand text-white flex items-center justify-center text-[11px] font-semibold" aria-hidden="true">OP</div>
+          <div class="leading-tight">
+            <label for="role-select" class="sr-only">Act as role (sent as X-Role)</label>
+            <select id="role-select" class="block text-xs font-semibold text-white bg-ink border-0 p-0 pr-5 focus:ring-0">
+              <option value="Admin">Admin</option>
+              <option value="Operator">Operator</option>
+              <option value="Analyst">Analyst</option>
+              <option value="Auditor">Auditor</option>
+            </select>
+            <label for="user-input" class="sr-only">User id (sent as X-User-Id)</label>
+            <input id="user-input" type="text" autocomplete="off" class="hidden xl:block w-24 text-[11px] text-slate-300 bg-transparent border-0 p-0 focus:ring-0" value="dashboard-user">
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Toast -->
+  <div id="toast-banner" hidden role="status" aria-live="polite" class="fixed bottom-5 right-5 z-50 max-w-md bg-ink text-white px-4 py-3 rounded-xl shadow-lg border border-slate-700 flex items-center gap-3">
+    <span id="toast-indicator" class="w-2.5 h-2.5 rounded-full shrink-0 bg-ok" aria-hidden="true"></span>
+    <div class="text-xs">
+      <div id="toast-title" class="font-semibold"></div>
+      <div id="toast-msg" class="text-slate-300 mt-0.5"></div>
+    </div>
+  </div>
+
+  <main id="content" tabindex="-1" class="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6">
+
+    <!-- ===================== OVERVIEW ===================== -->
+    <section id="p-overview" role="tabpanel" aria-labelledby="t-overview" class="tab-section space-y-6">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 class="text-xl font-bold text-ink tracking-tight">Security Posture Overview</h2>
+          <p id="overview-subtitle" class="text-sm text-slate-600 mt-0.5">Loading live data from the ActionGuard API...</p>
+        </div>
+        <div class="flex items-center gap-2.5">
+          <span id="mode-status-pill" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border bg-ok-tint text-ok-text border-ok-line">
+            <span id="mode-status-text">Active Enforcement Mode</span>
+          </span>
+          <button type="button" id="inspect-latest-btn" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-ink text-white hover:bg-brand">Inspect latest attack trail</button>
+        </div>
+      </div>
+
+      <!-- KPI cards -->
+      <div class="grid grid-cols-1 sm:grid-cols-3 xl:grid-cols-6 gap-4">
+        <div class="bg-white rounded-xl border border-slate-200 p-4">
+          <div class="flex items-center justify-between">
+            <h3 class="text-xs font-medium text-slate-600">Total Tool Calls</h3>
+            <span class="p-1.5 rounded-lg bg-brand-tint text-brand" aria-hidden="true">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+            </span>
+          </div>
+          <div class="mt-2.5 flex items-baseline gap-2">
+            <span id="kpi-total" class="text-2xl font-bold text-ink tracking-tight">-</span>
+            <span id="kpi-total-badge" class="text-xs font-medium text-brand"></span>
+          </div>
+          <div id="kpi-total-sub" class="mt-1 text-[11px] text-slate-600"></div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-slate-200 p-4">
+          <div class="flex items-center justify-between">
+            <h3 class="text-xs font-medium text-slate-600">Threats Detected</h3>
+            <span class="p-1.5 rounded-lg bg-high-tint text-high-text" aria-hidden="true">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+            </span>
+          </div>
+          <div class="mt-2.5 flex items-baseline gap-2">
+            <span id="kpi-threats" class="text-2xl font-bold text-ink tracking-tight">-</span>
+            <span id="kpi-threats-badge" class="text-xs font-medium text-high-text"></span>
+          </div>
+          <div id="kpi-threats-sub" class="mt-1 text-[11px] text-slate-600"></div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-slate-200 p-4">
+          <div class="flex items-center justify-between">
+            <h3 class="text-xs font-medium text-slate-600">Actions Blocked</h3>
+            <span class="p-1.5 rounded-lg bg-danger-tint text-danger-text" aria-hidden="true">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636"/></svg>
+            </span>
+          </div>
+          <div class="mt-2.5 flex items-baseline gap-2">
+            <span id="kpi-blocked" class="text-2xl font-bold text-ink tracking-tight">-</span>
+            <span id="kpi-blocked-badge" class="text-xs font-medium text-danger-text"></span>
+          </div>
+          <div id="kpi-blocked-sub" class="mt-1 text-[11px] text-slate-600"></div>
+        </div>
+
+        <button type="button" id="kpi-pending-card" class="text-left bg-white rounded-xl border border-slate-200 p-4 hover:border-brand-line">
+          <span class="flex items-center justify-between">
+            <span class="text-xs font-medium text-slate-600">Pending Approvals</span>
+            <span class="p-1.5 rounded-lg bg-caution-tint text-caution-text" aria-hidden="true">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+            </span>
+          </span>
+          <span class="mt-2.5 flex items-baseline gap-2">
+            <span id="kpi-pending" class="text-2xl font-bold text-ink tracking-tight">-</span>
+            <span id="kpi-pending-badge" class="text-xs font-medium text-caution-text"></span>
+          </span>
+          <span class="block mt-1 text-[11px] text-brand font-medium">Review the approval queue</span>
+        </button>
+
+        <button type="button" id="kpi-recover-card" class="text-left bg-white rounded-xl border border-slate-200 p-4 hover:border-brand-line">
+          <span class="flex items-center justify-between">
+            <span class="text-xs font-medium text-slate-600">Successful Recoveries</span>
+            <span class="p-1.5 rounded-lg bg-ok-tint text-ok-text" aria-hidden="true">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+            </span>
+          </span>
+          <span class="mt-2.5 flex items-baseline gap-2">
+            <span id="kpi-recover" class="text-2xl font-bold text-ink tracking-tight">-</span>
+            <span id="kpi-recover-badge" class="text-xs font-medium text-ok-text"></span>
+          </span>
+          <span id="kpi-recover-sub" class="block mt-1 text-[11px] text-slate-600"></span>
+        </button>
+
+        <button type="button" id="kpi-canary-card" class="text-left bg-white rounded-xl border border-slate-200 p-4 hover:border-brand-line">
+          <span class="flex items-center justify-between">
+            <span class="text-xs font-medium text-slate-600">Canary Tokens</span>
+            <span class="p-1.5 rounded-lg bg-brand-tint text-brand" aria-hidden="true">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"/></svg>
+            </span>
+          </span>
+          <span class="mt-2.5 flex items-baseline gap-2">
+            <span id="kpi-canary" class="text-2xl font-bold text-ink tracking-tight">-</span>
+            <span id="kpi-canary-badge" class="text-xs font-medium text-danger-text"></span>
+          </span>
+          <span id="kpi-canary-sub" class="block mt-1 text-[11px] text-slate-600"></span>
+        </button>
+      </div>
+
+      <!-- Charts -->
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div class="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+            <div>
+              <h3 class="text-sm font-semibold text-ink">Threat Interception and Taint Propagation Trend</h3>
+              <p id="trend-subtitle" class="text-xs text-slate-600">All, tainted and stopped tool calls over time</p>
             </div>
-            <div id="prov-correlate" class="sub-panel" role="tabpanel" aria-labelledby="subtab-correlate" tabindex="0" hidden>
-                <h2>Day View Correlation</h2>
-                <div id="day-graph-container" class="graph-box">Loading day graph...</div>
+            <ul class="flex items-center gap-4 text-xs" aria-hidden="true">
+              <li class="flex items-center gap-1.5 text-slate-600"><span class="w-2.5 h-2.5 rounded-sm bg-brand"></span>All calls</li>
+              <li class="flex items-center gap-1.5 text-slate-600"><span class="w-2.5 h-2.5 rounded-sm bg-high"></span>Tainted</li>
+              <li class="flex items-center gap-1.5 text-slate-600"><span class="w-2.5 h-2.5 rounded-sm bg-danger"></span>Blocked or contained</li>
+            </ul>
+          </div>
+          <div id="trend-chart" class="w-full overflow-hidden"></div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-slate-200 p-5 flex flex-col justify-between">
+          <div>
+            <h3 class="text-sm font-semibold text-ink">Firewall Policy Decisions</h3>
+            <p class="text-xs text-slate-600">Distribution of runtime tool call enforcement</p>
+          </div>
+          <div id="policy-bars" class="my-4 space-y-4"></div>
+          <div class="pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
+            <span class="text-slate-600">Provenance engine</span>
+            <span id="engine-status" class="font-mono font-medium text-slate-600">CONNECTING</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <div>
+              <h3 class="text-sm font-semibold text-ink">Active AI Agent Sessions</h3>
+              <p class="text-xs text-slate-600">Live taint state and runtime risk scoring</p>
             </div>
-        </section>
+            <button type="button" id="view-live-feed" class="text-xs font-medium text-brand hover:underline">View Live Feed</button>
+          </div>
+          <ul id="session-list" class="divide-y divide-slate-100"></ul>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <div>
+              <h3 class="text-sm font-semibold text-ink">Recent Security Alerts</h3>
+              <p class="text-xs text-slate-600">Latest BLOCK, CONTAIN and ESCALATE decisions with their reasons</p>
+            </div>
+            <button type="button" id="open-ledger" class="text-xs font-medium text-brand hover:underline">Audit Ledger</button>
+          </div>
+          <ul id="recent-alerts" class="divide-y divide-slate-100"></ul>
+        </div>
+      </div>
+    </section>
 
-        <!-- Audit Tab -->
-        <section id="tab-audit" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-audit" tabindex="0" hidden>
-            <h2 id="audit-heading">Audit Trail</h2>
-            <p class="sample-note" id="audit-sample" hidden>Sample data: the backend returned no audit events yet.</p>
-            <table aria-labelledby="audit-heading">
-                <thead>
-                    <tr><th scope="col">Time</th><th scope="col">Tool</th><th scope="col">Decision</th><th scope="col">Risk</th><th scope="col">Intent</th><th scope="col">Reason</th></tr>
-                </thead>
-                <tbody id="audit-body"></tbody>
-            </table>
-        </section>
+    <!-- ===================== LIVE MONITOR ===================== -->
+    <section id="p-monitor" role="tabpanel" aria-labelledby="t-monitor" hidden class="tab-section space-y-5">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 class="text-xl font-bold text-ink tracking-tight">Live Security Monitor</h2>
+          <p class="text-sm text-slate-600 mt-0.5">Real-time tool call interception stream with provenance taint inspection and inline policy enforcement.</p>
+        </div>
+        <div class="flex items-center gap-2.5">
+          <button type="button" id="live-stream-btn" aria-pressed="true" class="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold border bg-ok-tint text-ok-text border-ok-line">
+            <span id="live-stream-dot" class="w-2 h-2 rounded-full bg-ok animate-pulse" aria-hidden="true"></span>
+            <span id="live-stream-label">Live Stream: ON</span>
+          </button>
+          <button type="button" id="simulate-btn" aria-expanded="false" aria-controls="sim-form" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-ink text-white hover:bg-brand">Simulate tool call</button>
+        </div>
+      </div>
 
-        <!-- Approvals Tab -->
-        <section id="tab-approvals" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-approvals" tabindex="0" hidden>
-            <h2>Pending Approvals</h2>
-            <p class="sample-note" id="approvals-sample" hidden>Sample data: there are no pending approvals right now.</p>
-            <div id="approvals-list" class="card-grid"></div>
-        </section>
+      <form id="sim-form" hidden class="bg-white rounded-xl border border-brand-line p-5 space-y-4" aria-labelledby="sim-heading">
+        <div class="flex items-center justify-between pb-3 border-b border-slate-100">
+          <h3 id="sim-heading" class="text-sm font-bold text-ink">Simulate a tool call through the guard</h3>
+          <button type="button" id="sim-cancel" class="text-xs text-slate-600 hover:text-ink font-medium">Close</button>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div>
+            <label for="sim-task" class="block text-[11px] font-medium text-slate-600 mb-1">Task id (blank = start a new task)</label>
+            <input id="sim-task" type="text" autocomplete="off" class="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+          </div>
+          <div>
+            <label for="sim-agent" class="block text-[11px] font-medium text-slate-600 mb-1">Agent id</label>
+            <input id="sim-agent" type="text" value="agent-sim" autocomplete="off" class="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+          </div>
+          <div>
+            <label for="sim-prompt" class="block text-[11px] font-medium text-slate-600 mb-1">User prompt (new task)</label>
+            <input id="sim-prompt" type="text" value="Summarize the client's feedback document" class="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+          </div>
+          <fieldset class="md:col-span-3">
+            <legend class="block text-[11px] font-medium text-slate-600 mb-1">Allowed tools (new task scope)</legend>
+            <div id="sim-scope-tools" class="flex flex-wrap gap-4"></div>
+          </fieldset>
+          <div>
+            <label for="sim-paths" class="block text-[11px] font-medium text-slate-600 mb-1">Allowed paths (comma-separated)</label>
+            <input id="sim-paths" type="text" value="docs/" class="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+          </div>
+          <div>
+            <label for="sim-domains" class="block text-[11px] font-medium text-slate-600 mb-1">Allowed domains</label>
+            <input id="sim-domains" type="text" class="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+          </div>
+          <div>
+            <label for="sim-recipients" class="block text-[11px] font-medium text-slate-600 mb-1">Allowed recipients</label>
+            <input id="sim-recipients" type="text" class="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+          </div>
+          <div>
+            <label for="sim-tool" class="block text-[11px] font-medium text-slate-600 mb-1">Tool</label>
+            <select id="sim-tool" class="w-full text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800"></select>
+          </div>
+          <div class="md:col-span-2">
+            <label for="sim-params" class="block text-[11px] font-medium text-slate-600 mb-1">Parameters (JSON object)</label>
+            <textarea id="sim-params" rows="2" class="w-full font-mono text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">{"path": "docs/client_feedback.pdf"}</textarea>
+          </div>
+          <div class="md:col-span-2">
+            <label for="sim-inputs" class="block text-[11px] font-medium text-slate-600 mb-1">Input node ids (comma-separated, carry their taint)</label>
+            <input id="sim-inputs" type="text" class="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+          </div>
+          <div class="flex items-end gap-2">
+            <input id="sim-taint" type="checkbox" class="rounded border-slate-300">
+            <label for="sim-taint" class="text-xs text-slate-700">Mark the call as tainted</label>
+          </div>
+        </div>
+        <div class="flex justify-end">
+          <button type="submit" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-ink text-white hover:bg-brand">Send through ActionGuard</button>
+        </div>
+      </form>
 
-        <!-- Canaries Tab -->
-        <section id="tab-canaries" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-canaries" tabindex="0" hidden>
-            <h2 id="canaries-heading">Semantic Canary Tokens</h2>
-            <p class="sample-note" id="canaries-sample" hidden>Sample data: no canaries are planted yet.</p>
-            <div id="canary-alerts"></div>
-            <table aria-labelledby="canaries-heading">
-                <thead><tr><th scope="col">Location</th><th scope="col">Type</th><th scope="col">Status</th></tr></thead>
-                <tbody id="canary-body"></tbody>
-            </table>
-        </section>
+      <form id="monitor-filters" class="bg-white rounded-xl border border-slate-200 p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-3">
+          <div>
+            <label for="f-risk" class="block text-[11px] font-medium text-slate-600 mb-1">Risk Level</label>
+            <select id="f-risk" class="text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+              <option value="">All Risk Levels</option>
+              <option value="CRITICAL">Critical</option>
+              <option value="HIGH">High</option>
+              <option value="MEDIUM">Medium</option>
+              <option value="LOW">Low</option>
+            </select>
+          </div>
+          <div>
+            <label for="f-tool" class="block text-[11px] font-medium text-slate-600 mb-1">Tool</label>
+            <select id="f-tool" class="text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+              <option value="">All Tools</option>
+            </select>
+          </div>
+          <div>
+            <label for="f-decision" class="block text-[11px] font-medium text-slate-600 mb-1">Firewall Decision</label>
+            <select id="f-decision" class="text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+              <option value="">All Decisions</option>
+              <option value="ALLOW">Allow</option>
+              <option value="ESCALATE">Escalate</option>
+              <option value="BLOCK">Block</option>
+              <option value="CONTAIN">Contain</option>
+              <option value="RECOVER">Recover</option>
+            </select>
+          </div>
+        </div>
+        <div class="md:w-72">
+          <label for="f-search" class="block text-[11px] font-medium text-slate-600 mb-1">Search Agent or Resource</label>
+          <input id="f-search" type="search" placeholder="Filter by agent, path, action" class="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800 placeholder-slate-600">
+        </div>
+      </form>
 
-        <!-- Containment Tab -->
-        <section id="tab-containment" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-containment" tabindex="0" hidden>
-            <h2 id="containment-heading">Active Containment</h2>
-            <p class="sample-note" id="containment-sample" hidden>Sample data: no agent is contained right now.</p>
-            <table aria-labelledby="containment-heading">
-                <thead><tr><th scope="col">Action</th><th scope="col">Target</th><th scope="col">Before</th><th scope="col">After</th></tr></thead>
-                <tbody id="containment-body"></tbody>
-            </table>
-        </section>
+      <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse">
+            <caption class="sr-only">Intercepted tool calls, newest first</caption>
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                <th scope="col" class="py-3 px-4">Timestamp</th>
+                <th scope="col" class="py-3 px-4">AI Agent</th>
+                <th scope="col" class="py-3 px-4">Tool</th>
+                <th scope="col" class="py-3 px-4">Requested Action</th>
+                <th scope="col" class="py-3 px-4">Resource / Target</th>
+                <th scope="col" class="py-3 px-4">Risk Level</th>
+                <th scope="col" class="py-3 px-4">Decision</th>
+                <th scope="col" class="py-3 px-4 text-right">Inspect</th>
+              </tr>
+            </thead>
+            <tbody id="monitor-body" class="divide-y divide-slate-100 text-xs"></tbody>
+          </table>
+        </div>
+      </div>
 
-        <!-- Recovery Tab -->
-        <section id="tab-recovery" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-recovery" tabindex="0" hidden>
-            <h2>Recovery Events</h2>
-            <p class="sample-note" id="recovery-sample" hidden>Sample data: no checkpoints for this task yet.</p>
-            <ul id="recovery-list"></ul>
-        </section>
-    </main>
+      <div id="monitor-detail" hidden role="region" aria-labelledby="detail-title" tabindex="-1" class="bg-white rounded-xl border border-brand-line p-5">
+        <div class="flex items-center justify-between pb-3 border-b border-slate-100">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span id="detail-id" class="px-2 py-0.5 rounded text-xs font-mono font-semibold bg-brand-tint text-brand border border-brand-line"></span>
+            <h3 class="text-sm font-bold text-ink break-all" id="detail-title">Tool Interception Telemetry</h3>
+          </div>
+          <button type="button" id="detail-close" class="text-xs text-slate-600 hover:text-ink font-medium">Close</button>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mt-4 text-xs">
+          <div class="bg-slate-50 p-3 rounded-lg border border-slate-200">
+            <div class="text-[11px] font-semibold text-slate-600 uppercase">Provenance Origin</div>
+            <div id="detail-provenance" class="font-mono text-slate-800 mt-1 break-words"></div>
+            <div id="detail-reason" class="text-slate-600 mt-2 break-words"></div>
+            <div id="detail-facts" class="mt-3 space-y-1.5"></div>
+          </div>
+          <div class="md:col-span-2 space-y-4">
+            <div class="bg-white p-3 rounded-lg border border-slate-200">
+              <h4 class="text-[11px] font-semibold text-slate-600 uppercase mb-2">Why this decision</h4>
+              <div id="detail-why"></div>
+            </div>
+            <div class="bg-ink text-slate-100 p-3.5 rounded-lg font-mono text-[11px] overflow-x-auto">
+              <div class="text-slate-400 mb-1">// Intercepted tool call parameters and ActionGuard verdict</div>
+              <pre id="detail-payload" class="leading-relaxed whitespace-pre-wrap"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
 
-    <script src="app.js"></script>
+    <!-- ===================== ATTACK TRAIL ===================== -->
+    <section id="p-trail" role="tabpanel" aria-labelledby="t-trail" hidden class="tab-section space-y-5">
+      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          <h2 class="text-xl font-bold text-ink tracking-tight">Provenance Attack Trail</h2>
+          <p class="text-sm text-slate-600 mt-0.5">How untrusted data taints agent reasoning, per task and correlated across every task of the last 24 hours.</p>
+        </div>
+        <button type="button" id="scen-demo" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-ink text-white hover:bg-brand">Run live PDF attack</button>
+      </div>
+
+      <div id="trail-tabs" role="tablist" aria-label="Attack trail views" class="flex items-center gap-1 border-b border-slate-200"
+           data-on="border-brand text-brand font-semibold" data-off="border-transparent text-slate-600 font-medium hover:text-ink">
+        <button type="button" role="tab" id="tt-task" aria-controls="tp-task" aria-selected="true" class="px-3 py-2 -mb-px border-b-2 text-sm border-brand text-brand font-semibold">Separate Instruction Tracking</button>
+        <button type="button" role="tab" id="tt-day" aria-controls="tp-day" aria-selected="false" tabindex="-1" class="px-3 py-2 -mb-px border-b-2 text-sm border-transparent text-slate-600 font-medium hover:text-ink">Correlated Instructions (24h)</button>
+      </div>
+
+      <!-- Sub-tab 1: one task -->
+      <div id="tp-task" role="tabpanel" aria-labelledby="tt-task" class="space-y-5">
+        <div class="bg-white rounded-xl border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-4 text-xs">
+          <div class="flex items-center gap-2">
+            <label for="trail-task" class="font-medium text-slate-600">Task</label>
+            <select id="trail-task" class="max-w-[22rem] px-3 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200">
+              <option value="">Pick a recent task</option>
+            </select>
+          </div>
+          <ul class="flex flex-wrap items-center gap-4" aria-label="Provenance legend">
+            <li class="flex items-center gap-1.5 text-slate-600"><span class="w-3 h-3 rounded-full bg-ok" aria-hidden="true"></span>Trusted or clean</li>
+            <li class="flex items-center gap-1.5 text-slate-600"><span class="w-3 h-3 rounded-full bg-high" aria-hidden="true"></span>Tainted or contained</li>
+            <li class="flex items-center gap-1.5 text-slate-600"><span class="w-3 h-3 rounded-full bg-caution" aria-hidden="true"></span>Escalated</li>
+            <li class="flex items-center gap-1.5 text-slate-600"><span class="w-3 h-3 rounded-full bg-danger" aria-hidden="true"></span>Blocked</li>
+            <li class="flex items-center gap-1.5 text-slate-600"><span class="w-3 h-3 rounded-full border-2 border-dashed border-danger" aria-hidden="true"></span>Attack chain step</li>
+          </ul>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div class="lg:col-span-8 bg-white rounded-xl border border-slate-200 p-5 flex flex-col justify-between">
+            <div class="flex items-center justify-between gap-3 mb-3">
+              <div class="min-w-0">
+                <h3 id="graph-title" class="text-sm font-bold text-ink break-words">No trail loaded</h3>
+                <p id="graph-subtitle" class="text-xs text-slate-600 break-words"></p>
+              </div>
+              <span id="graph-badge" hidden class="shrink-0 px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-danger-tint text-danger-text border border-danger-line">EXFILTRATION STOPPED</span>
+            </div>
+            <div id="graph-canvas" class="w-full bg-slate-50 rounded-xl border border-slate-200 p-3 overflow-x-auto"></div>
+            <div class="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              <p id="graph-verdict" class="text-xs text-slate-600 break-words max-w-3xl"></p>
+              <button type="button" id="to-containment" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-ink text-white hover:bg-brand">View containment and recovery</button>
+            </div>
+          </div>
+
+          <div class="lg:col-span-4 bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="insp-heading" aria-live="polite">
+            <div class="flex items-center justify-between pb-3 border-b border-slate-100">
+              <h3 id="insp-heading" class="text-xs font-bold uppercase tracking-wider text-slate-600">Node Inspector</h3>
+              <span id="insp-step" class="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">NO NODE</span>
+            </div>
+            <div class="mt-4 space-y-3.5">
+              <div>
+                <div class="text-[11px] font-medium text-slate-600 uppercase">Node Title</div>
+                <div id="insp-title" class="text-base font-bold text-ink mt-0.5 break-words">Select a node</div>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div class="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                  <div class="text-[11px] text-slate-600">Trust Classification</div>
+                  <div id="insp-trust" class="text-xs font-bold text-slate-700 mt-0.5">-</div>
+                </div>
+                <div class="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                  <div class="text-[11px] text-slate-600">Timestamp</div>
+                  <div id="insp-time" class="font-mono text-xs font-semibold text-slate-800 mt-0.5">-</div>
+                </div>
+              </div>
+              <div>
+                <div class="text-[11px] font-medium text-slate-600 uppercase">Source Provenance Lineage</div>
+                <ul id="insp-lineage" class="font-mono text-xs text-slate-800 bg-slate-50 px-3 py-2 rounded-lg border border-slate-200 mt-1 space-y-1 break-words"><li>-</li></ul>
+              </div>
+              <div>
+                <div class="text-[11px] font-medium text-slate-600 uppercase">Associated Tool / Action</div>
+                <div id="insp-action" class="font-mono text-xs text-brand bg-brand-tint px-3 py-2 rounded-lg border border-brand-line mt-1 break-words">-</div>
+              </div>
+              <div>
+                <div class="text-[11px] font-medium text-slate-600 uppercase">Firewall Decision</div>
+                <div id="insp-decision" class="text-xs text-slate-700 bg-slate-50 p-3 rounded-lg border border-slate-200 mt-1 leading-relaxed break-words">-</div>
+              </div>
+              <div class="flex items-center justify-between text-[11px] text-slate-600">
+                <span>Risk Score</span>
+                <span id="insp-score" class="font-mono font-bold text-slate-700 text-xs">-</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="why-heading">
+          <div class="flex items-center justify-between pb-3 border-b border-slate-100">
+            <h3 id="why-heading" class="text-sm font-bold text-ink">Why this decision</h3>
+            <span id="why-event" class="font-mono text-[11px] text-slate-600">-</span>
+          </div>
+          <div id="why-panel" class="mt-3"></div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div class="lg:col-span-7 bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="intent-heading">
+            <div class="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
+              <div>
+                <h3 id="intent-heading" class="text-sm font-bold text-ink">Intent Verification</h3>
+                <p class="text-xs text-slate-600">The task's HMAC-signed intent anchor and every call checked against it</p>
+              </div>
+              <span id="intent-signature" class="shrink-0 px-2.5 py-1 rounded-full text-[11px] font-semibold border bg-slate-100 text-slate-700 border-slate-200">NO ANCHOR</span>
+            </div>
+            <div id="intent-panel" class="mt-3"></div>
+          </div>
+          <div class="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="task-chains-heading">
+            <div class="pb-3 border-b border-slate-100">
+              <h3 id="task-chains-heading" class="text-sm font-bold text-ink">Detected Chains in This Task</h3>
+              <p class="text-xs text-slate-600">Multi-step attack rules that fired, with links to their steps in the graph</p>
+            </div>
+            <ul id="task-chains" class="mt-3 space-y-3"></ul>
+          </div>
+        </div>
+
+        <details open class="bg-white rounded-xl border border-slate-200 p-5 text-xs">
+          <summary class="text-sm font-bold text-ink cursor-pointer">Text version of the graph</summary>
+          <div id="trail-list" class="mt-3"></div>
+        </details>
+      </div>
+
+      <!-- Sub-tab 2: correlated last 24h -->
+      <div id="tp-day" role="tabpanel" aria-labelledby="tt-day" hidden class="space-y-5">
+        <div class="bg-white rounded-xl border border-slate-200 p-5">
+          <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+            <div class="min-w-0">
+              <h3 class="text-sm font-bold text-ink">Task lanes and cross-task links</h3>
+              <p id="day-summary" class="text-xs text-slate-600 break-words">Loading the last 24 hours...</p>
+            </div>
+            <ul class="flex flex-wrap items-center gap-4 text-xs" aria-label="Correlation legend">
+              <li class="flex items-center gap-1.5 text-slate-600"><span class="w-5 border-t-2 border-slate-400" aria-hidden="true"></span>Within a task</li>
+              <li class="flex items-center gap-1.5 text-slate-600"><span class="w-5 border-t-2 border-dashed border-brand" aria-hidden="true"></span>Same agent, document or target</li>
+              <li class="flex items-center gap-1.5 text-slate-600"><span class="w-3 h-3 rounded-full border-2 border-dashed border-danger" aria-hidden="true"></span>Chain step</li>
+            </ul>
+          </div>
+          <div id="day-canvas" class="w-full bg-slate-50 rounded-xl border border-slate-200 p-3 overflow-x-auto"></div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div class="lg:col-span-7 bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="day-chains-heading">
+            <div class="pb-3 border-b border-slate-100">
+              <h3 id="day-chains-heading" class="text-sm font-bold text-ink">Detected Chains (24h)</h3>
+              <p class="text-xs text-slate-600">read_sensitive to send_external, untrusted_source to injected params, canary to outbound</p>
+            </div>
+            <ul id="day-chains" class="mt-3 space-y-3"></ul>
+          </div>
+          <div class="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="day-insp-heading" aria-live="polite">
+            <div class="pb-3 border-b border-slate-100">
+              <h3 id="day-insp-heading" class="text-sm font-bold text-ink">Selected Node</h3>
+            </div>
+            <div id="day-insp" class="mt-3 text-xs"></div>
+          </div>
+        </div>
+
+        <details open class="bg-white rounded-xl border border-slate-200 p-5 text-xs">
+          <summary class="text-sm font-bold text-ink cursor-pointer">Text version of the correlated view</summary>
+          <div id="day-list" class="mt-3"></div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ===================== CONTAINMENT & RECOVERY ===================== -->
+    <section id="p-containment" role="tabpanel" aria-labelledby="t-containment" hidden class="tab-section space-y-6">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 class="text-xl font-bold text-ink tracking-tight">Containment and Workflow Recovery</h2>
+          <p class="text-sm text-slate-600 mt-0.5">Contain the compromised agent (read-only, still running), prune tainted events after the last verified checkpoint as new ledger entries, and resume the task.</p>
+        </div>
+        <div class="flex flex-col items-start sm:items-end gap-2">
+          <div class="flex items-center gap-2">
+            <label for="cont-task" class="text-xs font-medium text-slate-600">Task</label>
+            <select id="cont-task" class="max-w-[18rem] text-xs font-medium bg-white border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+              <option value="">No tasks yet</option>
+            </select>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" id="recover-btn" aria-describedby="recover-hint" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-ink text-white hover:bg-brand disabled:opacity-60 disabled:cursor-not-allowed">Run recovery</button>
+            <button type="button" id="resume-btn" aria-describedby="recover-hint" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-white text-brand border border-brand-line hover:bg-brand-tint disabled:opacity-60 disabled:cursor-not-allowed">Resume task</button>
+          </div>
+          <p id="recover-hint" class="text-[11px] text-slate-600"></p>
+        </div>
+      </div>
+
+      <div class="bg-white rounded-xl border border-slate-200 p-6">
+        <div class="flex items-center justify-between gap-3 mb-5">
+          <div class="min-w-0">
+            <h3 class="text-sm font-bold text-ink">Recovery Pipeline: <span id="rec-title" class="font-mono text-brand break-all">-</span></h3>
+            <p class="text-xs text-slate-600">Each step is marked complete only from real state: audit decisions, checkpoints and the RECOVER ledger entries.</p>
+          </div>
+          <span id="rec-status-badge" class="shrink-0 px-3 py-1 rounded-full text-xs font-semibold border bg-slate-100 text-slate-700 border-slate-200">No incident</span>
+        </div>
+        <ol id="stepper" class="grid grid-cols-1 md:grid-cols-5 gap-3"></ol>
+        <div class="mt-5">
+          <div class="flex justify-between text-xs mb-1.5">
+            <span id="rec-progress-label" class="font-medium text-slate-600">Recovery progress</span>
+            <span id="rec-progress-pct" class="font-mono font-bold text-brand">0%</span>
+          </div>
+          <div class="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden" role="progressbar" id="rec-progress" aria-labelledby="rec-progress-label" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="rec-progress-bar" class="h-full bg-brand rounded-full" style="width: 0%"></div>
+          </div>
+        </div>
+        <div id="recover-result" class="mt-4"></div>
+      </div>
+
+      <div class="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        <div class="bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="threat-heading">
+          <div class="pb-3 border-b border-slate-100">
+            <h3 id="threat-heading" class="text-sm font-bold text-ink">Threat Level per Agent</h3>
+            <p class="text-xs text-slate-600">Graduated response: LOW logs, MEDIUM escalates, HIGH contains, CRITICAL contains and alerts</p>
+          </div>
+          <div id="threat-table" class="mt-3 overflow-x-auto"></div>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="filter-heading">
+          <div class="pb-3 border-b border-slate-100">
+            <h3 id="filter-heading" class="text-sm font-bold text-ink">Input Filter</h3>
+            <p class="text-xs text-slate-600">Injected instructions stripped from tool parameters before the tool runs: original vs sanitized</p>
+          </div>
+          <ul id="filter-list" class="mt-3 space-y-3"></ul>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="paths-heading">
+          <div class="pb-3 border-b border-slate-100">
+            <h3 id="paths-heading" class="text-sm font-bold text-ink">Quarantined Memory Paths</h3>
+            <p class="text-xs text-slate-600">Paths the contained agent may not touch until an Admin releases them</p>
+          </div>
+          <ul id="paths-list" class="mt-3 space-y-2"></ul>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="priv-heading">
+          <div class="pb-3 border-b border-slate-100">
+            <h3 id="priv-heading" class="text-sm font-bold text-ink">Privilege Downgrade</h3>
+            <p class="text-xs text-slate-600">Agents restricted to READ_ONLY. They keep running; only writes and outbound calls stop.</p>
+          </div>
+          <ul id="priv-list" class="mt-3 space-y-2"></ul>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div class="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="canary-heading">
+          <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+            <div>
+              <h3 id="canary-heading" class="text-sm font-bold text-ink">Canary Tokens</h3>
+              <p class="text-xs text-slate-600">Decoys planted at startup. Touching one is proof of compromise: the agent is contained at once. Values are never shown.</p>
+            </div>
+            <button type="button" id="canary-trigger-btn" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-ink text-white hover:bg-brand disabled:opacity-60 disabled:cursor-not-allowed">Trigger canary</button>
+          </div>
+          <div id="canary-table" class="mt-3 overflow-x-auto"></div>
+          <h4 class="text-[11px] font-semibold text-slate-600 uppercase mt-4 mb-2">Canary alerts</h4>
+          <ul id="canary-alerts" class="space-y-2"></ul>
+        </div>
+        <div class="bg-white rounded-xl border border-slate-200 p-5 flex flex-col justify-between space-y-4">
+          <div>
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 class="text-sm font-bold text-ink">Incident Root-Cause Analysis</h3>
+              <span id="rca-id" class="font-mono text-[11px] text-slate-600">-</span>
+            </div>
+            <p id="rca-text" class="text-xs text-slate-600 mt-3 leading-relaxed break-words"></p>
+          </div>
+          <div class="pt-3 border-t border-slate-100 space-y-2">
+            <h4 class="text-[11px] font-semibold text-slate-600 uppercase">Active Containments</h4>
+            <ul id="contained-workflows" class="space-y-2"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== APPROVALS ===================== -->
+    <section id="p-approvals" role="tabpanel" aria-labelledby="t-approvals" hidden class="tab-section space-y-5">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 class="text-xl font-bold text-ink tracking-tight">Human-in-the-Loop Approval Center</h2>
+          <p class="text-sm text-slate-600 mt-0.5">ESCALATE decisions paused by ActionGuard, waiting for an Admin or Operator. Each needs a reason, can't be approved by its requester, and expires after 5 minutes.</p>
+        </div>
+        <span class="px-3 py-1.5 rounded-lg text-xs bg-caution-tint text-caution-text font-semibold border border-caution-line"><span id="approval-header-count">0</span> Pending Requests</span>
+      </div>
+      <div id="approvals-grid" class="grid grid-cols-1 md:grid-cols-2 gap-5"></div>
+    </section>
+
+    <!-- ===================== TOOLS ===================== -->
+    <section id="p-tools" role="tabpanel" aria-labelledby="t-tools" hidden class="tab-section space-y-6">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 class="text-xl font-bold text-ink tracking-tight">Tools, Access Control and Risk Budget</h2>
+          <p class="text-sm text-slate-600 mt-0.5">Every tool the guard intercepts, who may call it (RBAC), and the thresholds that turn a risk score into a decision.</p>
+        </div>
+        <span id="tools-count" class="px-3 py-1.5 rounded-lg text-xs bg-ok-tint text-ok-text font-semibold border border-ok-line">- Tools Guarded</span>
+      </div>
+      <div id="tools-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5"></div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div class="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5" role="region" aria-labelledby="rbac-heading">
+          <div class="pb-3 border-b border-slate-100">
+            <h3 id="rbac-heading" class="text-sm font-bold text-ink">Access Control</h3>
+            <p id="rbac-sub" class="text-xs text-slate-600">Roles by tools and actions, built from the code's own permission tables</p>
+          </div>
+          <div id="rbac-table" class="mt-3 overflow-x-auto"></div>
+        </div>
+        <form id="budget-form" class="bg-white rounded-xl border border-slate-200 p-5 space-y-4" aria-labelledby="budget-heading">
+          <div class="pb-3 border-b border-slate-100">
+            <h3 id="budget-heading" class="text-sm font-bold text-ink">Risk Budget</h3>
+            <p class="text-xs text-slate-600">Risk at or above these levels escalates or blocks. The policy floor always applies first and can never be loosened.</p>
+          </div>
+          <div>
+            <label for="budget-escalate" class="block text-[11px] font-medium text-slate-600 mb-1">Escalate at</label>
+            <select id="budget-escalate" class="w-full text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+              <option value="LOW">LOW</option><option value="MEDIUM">MEDIUM</option><option value="HIGH">HIGH</option><option value="CRITICAL">CRITICAL</option>
+            </select>
+          </div>
+          <div>
+            <label for="budget-block" class="block text-[11px] font-medium text-slate-600 mb-1">Block at</label>
+            <select id="budget-block" class="w-full text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800">
+              <option value="LOW">LOW</option><option value="MEDIUM">MEDIUM</option><option value="HIGH">HIGH</option><option value="CRITICAL">CRITICAL</option>
+            </select>
+          </div>
+          <div class="flex items-center justify-between gap-3">
+            <p id="budget-status" class="text-[11px] text-slate-600 break-words">Loading...</p>
+            <button type="submit" id="budget-save" aria-describedby="budget-status" class="shrink-0 px-3.5 py-2 rounded-lg text-xs font-semibold bg-ink text-white hover:bg-brand disabled:opacity-60 disabled:cursor-not-allowed">Save</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- ===================== AUDIT LOGS ===================== -->
+    <section id="p-ledger" role="tabpanel" aria-labelledby="t-ledger" hidden class="tab-section space-y-5">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-xl font-bold text-ink tracking-tight">Tamper-Evident Audit Ledger</h2>
+            <span id="ledger-verify" class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border bg-slate-100 text-slate-700 border-slate-200">VERIFYING</span>
+          </div>
+          <p id="ledger-sub" class="text-sm text-slate-600 mt-0.5">SHA-256 hash-chained ledger of every tool request and firewall verdict.</p>
+        </div>
+        <div class="flex items-center gap-2.5">
+          <label for="audit-search" class="sr-only">Search the audit log</label>
+          <input id="audit-search" type="search" placeholder="Search event, role, user, agent, hash" class="text-xs bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 placeholder-slate-600 w-64">
+          <button type="button" id="export-btn" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-ink text-white hover:bg-brand">Export signed ledger</button>
+        </div>
+      </div>
+      <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse">
+            <caption class="sr-only">Audit ledger, newest first</caption>
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                <th scope="col" class="py-3 px-3">Event ID</th>
+                <th scope="col" class="py-3 px-3">Timestamp (UTC)</th>
+                <th scope="col" class="py-3 px-3">Role / User</th>
+                <th scope="col" class="py-3 px-3">AI Agent</th>
+                <th scope="col" class="py-3 px-3">Action</th>
+                <th scope="col" class="py-3 px-3">Resource</th>
+                <th scope="col" class="py-3 px-3">Decision</th>
+                <th scope="col" class="py-3 px-3">Policy Reason</th>
+                <th scope="col" class="py-3 px-3">Hash</th>
+              </tr>
+            </thead>
+            <tbody id="ledger-body" class="divide-y divide-slate-100 text-xs"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="bg-ink text-slate-300 py-4 px-6 mt-auto">
+    <div class="max-w-[1440px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs">
+      <div class="flex items-center gap-2">
+        <span class="font-semibold text-white">ActionGuard</span>
+        <span>Runtime Security Firewall for Autonomous AI Agents</span>
+      </div>
+      <div class="font-mono text-[11px] text-slate-300"><span id="footer-latency">Engine latency: -</span></div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
 </body>
 </html>

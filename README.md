@@ -5,7 +5,7 @@
 Implementation codename: ActionGuard
 
 [![tests](https://github.com/rvdharani-612/CYB02/actions/workflows/tests.yml/badge.svg)](https://github.com/rvdharani-612/CYB02/actions/workflows/tests.yml)
-![coverage 95%](https://img.shields.io/badge/coverage-95%25-brightgreen)
+![coverage 96%](https://img.shields.io/badge/coverage-96%25-brightgreen)
 ![python 3.12 | 3.13](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue)
 
 ---
@@ -54,7 +54,7 @@ Every requirement maps to code you can open. All paths are under `actionguard/ba
 | **Stop secret leaks** | `interception.py` → `is_sensitive()` (`SENSITIVE_PATTERNS`) plus the policy floor in `intercept()`: sensitive and out of scope → BLOCK; sensitive and tainted → BLOCK; tainted plus `send_email`/`http_get` → BLOCK. `chains.detect_chain()` (sensitive read then egress) and `canary.check()` (decoy secrets) → CONTAIN. |
 | **Block malicious plugins** | `intercept()` blocks any tool that isn't registered (`mocks.TOOLS`). `check_tool_permission()` (`ROLE_TOOLS`) limits which tools each role can call. The signed intent limits each task to its authorized tools, paths, domains and recipients. `containment.contain()` restricts a compromised agent to READ_ONLY, and `containment.authorize_operation()` then blocks its writes, deletes and email and any access to quarantined paths. The guard's own modules run through `call_teammate()`, which has a timeout and type checks and fails closed. |
 | **Warn the human** | Every response carries a `reason`. ESCALATE decisions create an approval (`intercept()` → `approvals` table) shown at `GET /approvals` and decided at `POST /approvals/{id}` (`main.py` → `decide_approval()`). There is a web UI at `/ui` and a terminal demo in `tests/demo_cli.py`. |
-| **Log the full attack trail** | `audit.py` → `log_decision()` writes every decision (allowed or not) with its risk, intent result, taint and latency. `add_node()` / `add_edge()` / `graph()` build the provenance graph served at `GET /provenance/{task_id}` and `/provenance/day`. `GET /audit` and `GET /stats` cover the rest. |
+| **Log the full attack trail** | `audit.py` → `log_decision()` writes every decision (allowed or not) with its risk, intent result, taint and latency. `add_node()` / `add_edge()` / `graph()` build the provenance graph served at `GET /provenance/{task_id}` and `/provenance/day`. Each audit row is sealed into a SHA-256 hash chain (`chain_hash`), and `verify_chain()` behind `GET /audit/verify` detects any edit or deletion. `GET /audit` and `GET /stats` cover the rest. |
 
 ## 4. Architecture
 
@@ -103,15 +103,34 @@ Every requirement maps to code you can open. All paths are under `actionguard/ba
 | **Intent anchoring (SHA-256 + HMAC)** | At task start, the prompt is hashed (SHA-256), and the task id, prompt hash and scope (allowed tools, paths, domains, recipients) are signed with HMAC-SHA256. Every tool call is checked against the stored anchor, and a tampered anchor counts as VIOLATION. Text injected later can't widen the scope, because it can't produce a valid signature. |
 | **Taint tracking and provenance graph** | Every prompt, tool call and returned document becomes a node. Edges (`triggered`, `produced`, `influenced`, `approved_from`, `denied_from`) record what caused what. Documents containing injection phrases or hidden-text CSS are tainted, and the taint carries forward to every call that uses them, whatever the agent claims. |
 | **Policy floor** | Hard rules checked before the risk score: sensitive and out of scope → BLOCK; sensitive and tainted → BLOCK; tainted email → BLOCK; tainted `http_get` → BLOCK, or ESCALATE if the domain is in scope. The risk engine can make a decision stricter but can never loosen these rules. |
-| **RBAC** | Four roles. The RBAC table in [API_CONTRACT.md](API_CONTRACT.md) is checked against the code by a test. Admin: everything. Operator: all tools, approve. Analyst: `read_file` and `http_get`, view only. Auditor: read-only. A forbidden tool call is logged as a BLOCK, not just refused. |
+| **RBAC** | Four roles. The RBAC table in [API_CONTRACT.md](API_CONTRACT.md) is checked against the code by a test. Admin: everything, including the risk budget, path release and privilege restore. Operator: all tools, approve. Analyst: `read_file` and `http_get`, view only. Auditor: read-only. A forbidden tool call is logged as a BLOCK, not just refused. `GET /rbac` returns the matrix built from the code's own tables; the dashboard shows it on the Tools tab, and every event records the caller's role. |
 | **Human approvals** | ESCALATE decisions wait for a human. Each approval can be decided once, expires in 5 minutes, needs a written reason, and can't be approved by the person who made the request. Approving runs the original call and logs a new ALLOW event linked to the original; denying logs a BLOCK. A policy-floor BLOCK can never be approved. |
-| **Canaries** | Decoy secrets (fake API keys, decoy files, decoy URLs) planted with `canary.plant_canary()`. Only the SHA-256 fingerprint is listed, never the value. Any tool call whose parameters contain a canary's value or location, at any nesting depth, returns CONTAIN, and a redacted CRITICAL alert is recorded. `GET /canaries` lists canaries and alerts. |
-| **Containment** | On CONTAIN (canary hit or attack chain), the affected agent is downgraded to READ_ONLY rather than killed, so it keeps running for safe reads. Its writes, deletes and email are blocked, and specific memory paths can be quarantined. Severity sets the response: LOW logs, MEDIUM escalates, HIGH contains, CRITICAL contains and alerts. Every action is kept in a reversible containment history. `GET /containment` shows active containment. |
+| **Canaries** | Decoy secrets (fake API keys, decoy files, decoy URLs) planted with `canary.plant_canary()`. Three defaults are planted at startup when none exist (`ACTIONGUARD_DEFAULT_CANARIES=0` turns this off), and `POST /demo/canary` runs an agent that touches one. Only the SHA-256 fingerprint is listed, never the value. Any tool call whose parameters contain a canary's value or location, at any nesting depth, returns CONTAIN, and a redacted CRITICAL alert is recorded. `GET /canaries` lists canaries and alerts. |
+| **Containment** | On CONTAIN (canary hit or attack chain), the affected agent is downgraded to READ_ONLY rather than killed, so it keeps running for safe reads. Its writes, deletes and email are blocked, and specific memory paths can be quarantined. Severity sets the response: LOW logs, MEDIUM escalates, HIGH contains, CRITICAL contains and alerts. Every action is kept in a reversible containment history. `GET /containment` shows active containment; `/containment/threat-levels`, `/sanitized`, `/paths` and `/agents` feed the dashboard, and an Admin can release a path or restore an agent. |
 | **Risk scoring** | Every call gets a 0-100 score from six weighted factors: data sensitivity, tool destructiveness, external egress, input taint, intent drift or violation, and novelty (the first use of a tool in a task). The score maps to LOW, MEDIUM, HIGH or CRITICAL, and every factor is listed in the reason. |
 | **Attack-chain detection** | Looks at the last 20 events of the task. Three rules: a sensitive read followed by an outbound call; a canary touched followed by an outbound call; a tainted outbound call carrying injected instructions. A detected chain returns CONTAIN. |
-| **Checkpoints and recovery** | A checkpoint is saved after every ALLOW. `POST /recover/{task}` (Admin) finds the last verified checkpoint, prunes the tainted events after it (marked RECOVER in the audit log), and restores its state. A checkpoint failure never changes a decision. |
+| **Checkpoints and recovery** | A checkpoint is saved after every ALLOW. `POST /recover/{task}` (Admin) finds the last verified checkpoint, prunes the tainted events after it and restores its state. Pruning **appends** one RECOVER event per pruned event (tool `recover`, `inputs` = the pruned id) and never edits a logged row, so the hash chain stays valid and the original BLOCK / CONTAIN decisions are kept. Running it twice adds nothing. A checkpoint failure never changes a decision. |
+| **Risk budget** | `GET/PUT /policy/risk-budget` (PUT is Admin only, stored in SQLite): the risk level at which a call ESCALATEs (default MEDIUM) or BLOCKs (default HIGH). It only applies after the policy floor and intent rules, so it can never loosen them; it can tighten the in-scope tainted `http_get` floor from ESCALATE to BLOCK. `escalate_at` above `block_at` is rejected with 422. |
+| **Input filter** | M3's `filter_injection` strips injected instructions from the parameters before the tool runs. Detection still runs on the original parameters, and the tool (including an approved re-run) runs with the sanitized ones. If nothing safe is left the call is BLOCKed; if the filter fails, the guard fails closed. |
+| **Explainable decisions** | Every event stores its `risk_factors` (name, weight, detail) and a `trace` (deciding stage, floor rule, intent result, taint sources, chains, canary, sanitized params, thresholds, plain-language `why`). The dashboard shows them as "Why this decision". |
 | **Google Services** | Optional and off by default. **Gemini** (`gemini-2.5-flash`) gives a second opinion on prompt injection in every document an agent reads; it can only add taint. **Cloud Logging** receives a copy of every audit event. A **Dockerfile** and **cloudbuild.yaml** deploy to **Cloud Run**. See [section 7](#7-google-services). |
+| **Tamper-evident audit ledger** | Every event stores `chain_hash = sha256(previous hash + the event's fields)` in insertion order. `GET /audit/verify` recomputes the chain and returns `{valid, head_hash, count, first_invalid, reason}`. Events logged before the chain existed are sealed once at startup. |
+| **Security dashboard** | `/ui`: Overview, Live Monitor, Attack Trail, Containment, Approvals, Tools and Audit Logs tabs. Light layout with one palette defined once in `style.css` (black, slate blue, slate greys; red / orange / yellow / green only for status), plain-text badges, no emoji, and a hexagonal gate logo that is also the favicon. Every figure comes from the API; empty data shows an empty state, never a placeholder number. Text contrast is at least 4.5:1, checked by a test. |
 | **Measured overhead** | Each decision records how long the guard took (`latency_ms`, which excludes the tool itself). `GET /stats` reports the average and p95. |
+
+### Feature map
+
+| # | Feature | Endpoints | Code | Tests |
+|---|---|---|---|---|
+| F1 | Attack Trail: separate tracking per task, correlated instructions across tasks (24h lanes, cross-task links, chains); role and user in the audit log; RBAC matrix | `GET /provenance/{task}`, `GET /provenance/day`, `GET /audit`, `GET /rbac` | `main.py` (`correlate`, `detected_chains`, `get_rbac`), `audit.py`, `app.js` (Attack Trail, Ledger, Tools) | `test_features.py`: `test_day_view_has_lanes_cross_links_and_chains`, `test_cross_links_join_tasks_that_touch_the_same_target`, `test_rbac_matrix_is_built_from_the_code`; `test_rbac_rule7.py` |
+| F2 | Canary tokens: defaults at startup, trigger from the UI, alerts, KPI tile | `GET /canaries`, `POST /demo/canary` | `main.py` (`ensure_default_canaries`, `demo_canary`), `mocks.py` (`CANARY_DEFAULTS`), `canary.py` (M3) | `test_features.py`: `test_default_canaries_planted_once_without_values`, `test_canary_demo_contains_the_agent_and_blocks_egress`; `test_m3_canary.py` |
+| F3 | Risk budget and "Why this decision" (risk factors and decision trace stored on every event) | `GET/PUT /policy/risk-budget`, `GET /audit` | `interception.py` (`get_risk_budget`, `set_risk_budget`, `explain_decision`), `db.py` (`policy_settings`), `models.py` | `test_features.py`: `test_risk_budget_*`, `test_corrupt_budget_value_falls_back_to_the_strict_default`, `test_budget_can_tighten_the_tainted_http_get_floor_to_block`, `test_every_event_stores_risk_factors_and_a_why_trace`, `test_floor_rule_is_named_in_the_trace` |
+| F4 | Detected attack chains, linked to graph nodes and fed into the 24h view | `GET /chains`, `GET /provenance/{task}`, `GET /provenance/day` | `chains.py` (M2), `main.py` (`detected_chains`) | `test_features.py`: `test_chains_parsed_from_legacy_reason_without_trace`, `test_day_view_has_lanes_cross_links_and_chains` |
+| F5 | Containment: threat level and graduated response, input filter (original vs sanitized), quarantined paths with release, privilege downgrade with restore | `GET /containment/threat-levels`, `GET /containment/sanitized`, `GET /containment/paths`, `POST /containment/paths/release`, `GET /containment/agents`, `POST /containment/agents/{id}/restore` | `main.py`, `interception.py` (input filter step), `containment.py` (M3) | `test_features.py`: `test_threat_levels_and_privilege_restore`, `test_quarantined_paths_release`, `test_graduated_response_table_matches_m3`, `test_input_filter_*`, `test_approval_runs_the_sanitized_params`; `test_m3_containment.py` |
+| F6 | Recovery that appends RECOVER events and never edits the ledger; stepper: checkpoint, pruned, restored, resumed | `GET /checkpoints/{task}`, `POST /recover/{task}`, `GET /audit/verify` | `recovery.py` (`recover`), `audit.py` | `test_ledger_tools.py`: `test_recovery_appends_events_and_keeps_the_ledger_valid`; `test_features.py`: `test_v1_rows_still_verify_and_unknown_versions_fail` |
+| Intent | Intent verification: the signed anchor and each call's MATCH / DRIFT / VIOLATION | `GET /intent/{task}` | `intent.py` (`anchor_status`), `main.py` (`get_intent`) | `test_features.py`: `test_intent_endpoint_shows_anchor_and_per_call_results`, `test_tampered_anchor_shows_invalid_signature`; `test_intent.py` |
+
+The dashboard side of every row is covered by `test_frontend.py` and `tests/frontend_xss_check.js`.
 
 **Status:**
 - **M1 (complete and tested):** the pipeline, intent anchoring, policy floor, taint and provenance, RBAC,
@@ -120,9 +139,10 @@ Every requirement maps to code you can open. All paths are under `actionguard/ba
   files and URLs, detected anywhere in nested parameters), path quarantine (`quarantine_path` /
   `release_quarantined_path`), privilege downgrade to READ_ONLY with restore, severity-based containment, and a
   history of canary detections, alerts and containment actions. See [API_CONTRACT.md, "M3: canaries and containment"](API_CONTRACT.md#m3-canaries-and-containment-feature-api).
-  No canaries are planted when the server starts, so the default demo doesn't trigger one.
+  Three default canaries are planted at startup (none at the paths the default demo reads, so it doesn't trigger one);
+  `POST /demo/canary` or the dashboard's "Trigger canary" button does.
 - **M2 (real implementation):** the risk engine (six weighted factors), attack-chain detection (three rules) and
-  selective recovery (prunes tainted events after the last good checkpoint).
+  selective recovery (prunes tainted events after the last good checkpoint by appending RECOVER events).
 
 Nothing runs on baseline code any more: every module is its owner's real implementation, behind the signatures in
 [API_CONTRACT.md](API_CONTRACT.md).
@@ -271,7 +291,7 @@ Deployment choices, all in `cloudbuild.yaml`:
 .venv/bin/python tests/member3_demo.py            # M3's offline canary and containment walkthrough
 ```
 
-- **One command:** 247 tests pass in about 5 s with **95% coverage** of `actionguard/backend`. No server is needed,
+- **One command:** 295 tests pass in about 8 s with **96% coverage** (96.4%) of `actionguard/backend`. No server is needed,
   and each test uses its own temp DB.
 - **CI:** GitHub Actions (`.github/workflows/tests.yml`) runs the same command on Python 3.12 and 3.13 for every
   push and pull request, and fails below 85% coverage.
@@ -289,7 +309,9 @@ Deployment choices, all in `cloudbuild.yaml`:
 | `test_intent.py` | 15 | HMAC anchoring, tamper detection, MATCH / DRIFT / VIOLATION, path traversal, absolute paths, null bytes, backslashes |
 | `test_policy_floor.py` | 14 | Every policy-floor rule, including that a permissive risk score can't loosen it |
 | `test_m3_canary.py`, `test_m3_containment.py` | 9 | M3's own tests: planting and nested detection of canaries, redaction, CRITICAL containment on a hit; severity adapter, injection filter, path quarantine, READ_ONLY privileges and restore |
-| `test_frontend.py` | 7 | Dashboard XSS: a Node check (`frontend_xss_check.js`) feeds attacker payloads to every render function and fails if any becomes HTML; no `innerHTML` or inline handlers; ARIA tabs, live regions, skip link, focus styles, reduced motion; 4.5:1 contrast computed from the CSS |
+| `test_frontend.py` | 15 | Dashboard: a Node check (`frontend_xss_check.js`) feeds attacker payloads to every render function and fails if any becomes HTML, and checks behaviour (badges, KPIs, graph classes, chains, why and intent panels, day layout, recovery stepper, containment panels, RBAC matrix, ledger); no `innerHTML` or inline handlers; relative API paths that all exist; one palette (no off-palette colours), no emoji, logo and favicon; ARIA tabs and sub-tabs with arrow keys; the nav fits at 1024px and scrolls below; live regions, skip link, labels, text alternatives for the graphs; focus ring, reduced motion; 4.5:1 text contrast computed from the palette in `style.css` |
+| `test_ledger_tools.py` | 15 | `GET /tools` (params, egress and sensitive flags, roles match `check_tool_permission`); `GET /audit/verify` on an empty ledger, after the demo, after edits or deletions (5 tamper cases), after recovery (RECOVER events appended, no row changed), for legacy unsealed rows, under 8 concurrent writers; 403 for unknown roles |
+| `test_features.py` | 25 | F1-F6 and intent: risk budget (defaults, Admin only, 422, corrupt value, never loosens the floor), risk factors and trace, input filter (sanitize, reject, fail closed, approved re-run), default canaries and the canary demo, threat levels, path release, privilege restore, RBAC matrix, intent endpoint, 24h lanes / cross-links / chains, v1 ledger rows |
 | `test_google.py` | 27 | Gemini and Cloud Logging, both mocked: no key means rules only; Gemini adds but never clears a detection; error, timeout and bad-JSON fallbacks; taint from a Gemini detection blocks egress; Cloud Logging payload and severities; a logging failure never fails a request |
 
 ## 9. Security design
@@ -311,6 +333,8 @@ Deployment choices, all in `cloudbuild.yaml`:
 - **XSS-safe dashboard.** Tool parameters, reasons, paths and email addresses are attacker-controlled. The
   dashboard inserts them only as text (`textContent` / `createElement`, never `innerHTML`), and
   `tests/frontend_xss_check.js` feeds attacker payloads to every render function to prove it.
+- **Tamper-evident ledger.** Audit rows are hash-chained, so editing or deleting a past decision is detected by
+  `GET /audit/verify`, and the dashboard shows the result on the Audit Ledger tab.
 - **Everything is logged.** Blocked calls, RBAC denials and fail-closed decisions are all written to the audit log
   with their reason. There is no silent path.
 - **Known limitation.** RBAC uses the `X-Role` / `X-User-Id` headers as sent; this is demo RBAC, not

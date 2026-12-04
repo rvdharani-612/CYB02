@@ -1,19 +1,24 @@
 """ActionGuard API. Owner: M1 (integration owner). Run: cd backend && uvicorn main:app --reload"""
+import inspect
 import os
+import re
 import time
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 import audit, canary, containment, recovery
 from db import execute, init_db, rows
-from intent import anchor_intent
-from interception import (TeammateFailure, call_teammate, check_is_contained_result, intercept,
-                          record_provenance, save_checkpoint_after_allow)
-from mocks import OUTBOX, run_mock_agent, run_tool
+from intent import anchor_intent, anchor_status
+from interception import (EGRESS_TOOLS, ROLE_TOOLS, TeammateFailure, call_teammate, check_is_contained_result,
+                          check_tool_permission, get_risk_budget, intercept, record_provenance,
+                          save_checkpoint_after_allow, set_risk_budget)
+from mocks import CANARY_DEFAULTS, FAKE_FS, OUTBOX, TOOLS, run_canary_agent, run_mock_agent, run_tool
 from models import (ActionEvent, ApprovalDecision, Decision, IntentResult, ProvenanceNode, RiskLevel, Role,
                     TaskStartRequest,
                     TaskStartResponse, ToolCallRequest, ToolCallResponse, new_id)
@@ -23,6 +28,7 @@ CAN_RUN = {Role.ADMIN, Role.OPERATOR, Role.ANALYST}      # start tasks / run the
 CAN_APPROVE = {Role.ADMIN, Role.OPERATOR}
 CAN_VIEW = {Role.ADMIN, Role.OPERATOR, Role.ANALYST, Role.AUDITOR}
 CAN_RECOVER = {Role.ADMIN}
+CAN_ADMIN = {Role.ADMIN}                                  # risk budget, release paths, restore privileges
 
 
 class Caller:
@@ -45,6 +51,9 @@ def require(caller: Caller, allowed: set, action: str) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     print(init_db())
+    print(audit.seal_unchained_events())
+    if os.environ.get("ACTIONGUARD_DEFAULT_CANARIES", "1") != "0":
+        print(ensure_default_canaries())
     print("Gemini injection detector:", "on" if os.environ.get("GEMINI_API_KEY") else "off (GEMINI_API_KEY not set)")
     print("Cloud Logging export:", f"on (project {os.environ['GOOGLE_CLOUD_PROJECT']})"
           if os.environ.get("GOOGLE_CLOUD_PROJECT") else "off (GOOGLE_CLOUD_PROJECT not set)")
@@ -53,6 +62,18 @@ async def lifespan(_app: FastAPI):
         audit.flush_cloud_logging()
     except Exception as e:  # noqa: BLE001
         print(f"Cloud Logging flush failed: {e}")
+
+
+def ensure_default_canaries() -> str:
+    """Plant the default decoys with M3's canary.plant_canary() if no canary exists yet."""
+    existing = canary.list_canaries()
+    if existing:
+        return f"Canaries: {len(existing)} already planted"
+    for kind, location in CANARY_DEFAULTS:
+        token = canary.plant_canary(kind, location)
+        if kind == "api_key":       # the decoy key file holds the real canary value (fingerprint-detectable)
+            FAKE_FS[location] = f"BILLING_API_KEY={token['value']}\n"
+    return f"Canaries: planted {len(CANARY_DEFAULTS)} default decoys ({', '.join(l for _, l in CANARY_DEFAULTS)})"
 
 
 app = FastAPI(title="ActionGuard - Runtime Security Firewall for Autonomous AI Agents", lifespan=lifespan)
@@ -81,18 +102,108 @@ def tool_call(body: ToolCallRequest, c: Caller = Depends(get_caller)):
 
 
 # ---------- provenance ----------
+def _target(params) -> str:
+    p = params if isinstance(params, dict) else {}
+    return str(p.get("path") or p.get("url") or p.get("to") or "")
+
+
+def detected_chains(events: list[dict]) -> list[dict]:
+    """Attack chains (Feature 4) found in these events: from the decision trace, or parsed from the reason
+    for events logged before traces existed."""
+    out = []
+    for e in events:
+        found = (e.get("trace") or {}).get("chains") or []
+        if not found and (e.get("reason") or "").startswith("Attack chain detected: "):
+            body = e["reason"][len("Attack chain detected: "):].split(". Taint")[0].split(". Intent")[0]
+            found = [{"rule": part.split(":")[0].strip(), "steps": [e["id"]], "note": part.strip()}
+                     for part in body.split(" | ")]
+        for ch in found:
+            out.append({"event_id": e["id"], "task_id": e["task_id"], "agent_id": e["agent_id"], "ts": e["ts"],
+                        "decision": e["decision"], "rule": ch.get("rule"), "steps": ch.get("steps") or [e["id"]],
+                        "note": ch.get("note", "")})
+    return sorted(out, key=lambda x: x["ts"], reverse=True)
+
+
+def correlate(g: dict, events: list[dict]) -> dict:
+    """Cross-task links for the 24h view: the same agent, document or target seen in different tasks.
+    Each key links the first node of each task to the next task's, in time order."""
+    by_id = {e["id"]: e for e in events}
+    groups: dict[tuple, list] = defaultdict(list)
+    for n in g["nodes"]:
+        if n["type"] == "tool_call":
+            if n.get("source"):
+                groups[("same_agent", n["source"])].append(n)
+            t = _target((by_id.get(n["id"]) or {}).get("params"))
+            if t:
+                groups[("same_target", t)].append(n)
+        elif n["type"] == "document" and n.get("source"):
+            groups[("same_document", n["source"])].append(n)
+    links, seen = [], set()
+    for (relation, key), nodes in sorted(groups.items(), key=lambda kv: (kv[0][0] != "same_document", kv[0])):
+        first: dict = {}
+        for n in sorted(nodes, key=lambda n: n["ts"] or 0):
+            first.setdefault(n["task_id"], n)
+        seq = list(first.values())
+        for a, b in zip(seq, seq[1:]):
+            pair = (a["task_id"], b["task_id"], key)
+            if pair in seen:
+                continue
+            seen.add(pair)
+            links.append({"from_id": a["id"], "to_id": b["id"], "relation": relation, "key": key,
+                          "from_task": a["task_id"], "to_task": b["task_id"]})
+    lanes = []
+    for n in sorted(g["nodes"], key=lambda n: n["ts"] or 0):
+        if n["task_id"] not in {l["task_id"] for l in lanes}:
+            prompt = next((m for m in g["nodes"] if m["id"] == n["task_id"]), None)
+            agents = sorted({m["source"] for m in g["nodes"] if m["task_id"] == n["task_id"] and m["type"] == "tool_call"})
+            lanes.append({"task_id": n["task_id"], "label": prompt["label"] if prompt else n["task_id"], "agents": agents})
+    return {"cross_links": links, "lanes": lanes}
+
+
 @app.get("/provenance/day")  # declared before /{task_id} so 'day' isn't read as a task id
 def provenance_day(c: Caller = Depends(get_caller)):
+    """Correlated instructions: every task of the last 24h, task lanes, cross-task links, detected chains."""
     require(c, CAN_VIEW, "view provenance")
-    g = audit.graph(since=time.time() - 86400)
-    g["reason"] += " (last 24h)"
+    since = time.time() - 86400
+    g = audit.graph(since=since)
+    events = audit.query_events(since=since, limit=5000)
+    g.update(correlate(g, events))
+    g["chains"] = detected_chains(events)
+    g["reason"] += (f" (last 24h): {len(g['lanes'])} task lane(s), {len(g['cross_links'])} cross-task link(s), "
+                    f"{len(g['chains'])} detected chain(s)")
     return g
 
 
 @app.get("/provenance/{task_id}")
 def provenance(task_id: str, c: Caller = Depends(get_caller)):
     require(c, CAN_VIEW, "view provenance")
-    return audit.graph(task_id=task_id)
+    g = audit.graph(task_id=task_id)
+    g["chains"] = detected_chains(audit.query_events(task_id=task_id, limit=1000))
+    return g
+
+
+@app.get("/chains")
+def get_chains(hours: float = 24, c: Caller = Depends(get_caller)):
+    """Detected attack chains (rule, linked steps, note) in the last `hours` hours."""
+    require(c, CAN_VIEW, "view attack chains")
+    return detected_chains(audit.query_events(since=time.time() - hours * 3600, limit=5000))
+
+
+@app.get("/intent/{task_id}")
+def get_intent(task_id: str, c: Caller = Depends(get_caller)):
+    """The signed intent anchor (hash, scope, signature validity; never the secret) and every call's
+    MATCH / DRIFT / VIOLATION against it."""
+    require(c, CAN_VIEW, "view intent anchors")
+    status = anchor_status(task_id)
+    if status is None:
+        raise HTTPException(404, f"No intent anchor for task '{task_id}'.")
+    calls = sorted(audit.query_events(task_id=task_id, limit=1000), key=lambda e: e["ts"])
+    status["calls"] = [{"event_id": e["id"], "ts": e["ts"], "tool": e["tool"], "target": _target(e["params"]),
+                        "intent_result": e["intent_result"], "decision": e["decision"],
+                        "reason": ((e.get("trace") or {}).get("intent") or {}).get("reason")
+                                  or ("not evaluated: stopped before the intent check" if not e["intent_result"] else None)}
+                       for e in calls if e["tool"] != "recover"]
+    return status
 
 
 # ---------- audit / approvals ----------
@@ -101,6 +212,76 @@ def get_audit(task_id: Optional[str] = None, decision: Optional[str] = None, too
               agent_id: Optional[str] = None, limit: int = 200, c: Caller = Depends(get_caller)):
     require(c, CAN_VIEW, "view the audit log")
     return audit.query_events(task_id, decision, tool, agent_id, limit=limit)
+
+
+@app.get("/audit/verify")
+def verify_audit(c: Caller = Depends(get_caller)):
+    """Recompute the SHA-256 hash chain over every logged event: {valid, head_hash, count, first_invalid, reason}."""
+    require(c, CAN_VIEW, "verify the audit log")
+    return audit.verify_chain()
+
+
+# ---------- tools ----------
+SENSITIVE_ACCESS_TOOLS = {"read_file"}    # can read stored data that may hold secrets
+ROLE_ORDER = [Role.ADMIN, Role.OPERATOR, Role.ANALYST, Role.AUDITOR]   # most to least privileged
+
+
+@app.get("/tools")
+def get_tools(c: Caller = Depends(get_caller)):
+    """Every tool the guard knows, its risk flags, and which roles may call it (from ROLE_TOOLS)."""
+    require(c, CAN_VIEW, "view tools")
+    out = []
+    for name, fn in TOOLS.items():
+        params = [p.name for p in inspect.signature(fn).parameters.values()]
+        roles = [r.value for r in ROLE_ORDER if "*" in ROLE_TOOLS[r] or name in ROLE_TOOLS[r]]
+        egress, sensitive = name in EGRESS_TOOLS, name in SENSITIVE_ACCESS_TOOLS
+        notes = (["sends data out of the system: blocked when tainted"] if egress else []) + \
+                (["can read local data that may hold secrets: sensitive paths are policy-checked"] if sensitive else [])
+        out.append({"name": name, "params": params, "egress": egress, "sensitive": sensitive, "roles": roles,
+                    "reason": f"{name}: " + ("; ".join(notes) or "no special risk flags")
+                              + f"; callable by {', '.join(roles)}"})
+    return out
+
+
+CAPABILITIES = [("run", "Start tasks and run demos", CAN_RUN), ("approve", "Approve or deny escalations", CAN_APPROVE),
+                ("recover", "Trigger recovery", CAN_RECOVER), ("view", "View audit, graphs and stats", CAN_VIEW),
+                ("admin", "Change the risk budget, release paths, restore privileges", CAN_ADMIN)]
+
+
+@app.get("/rbac")
+def get_rbac(c: Caller = Depends(get_caller)):
+    """The access-control matrix, built from the code's own tables (ROLE_TOOLS and the CAN_* sets)."""
+    require(c, CAN_VIEW, "view access control")
+    columns = [{"key": f"tool:{t}", "label": t, "kind": "tool"} for t in TOOLS] + \
+              [{"key": k, "label": label, "kind": "action"} for k, label, _ in CAPABILITIES]
+    matrix = {}
+    for r in ROLE_ORDER:
+        row = {f"tool:{t}": check_tool_permission(r, t)[0] for t in TOOLS}
+        row.update({k: r in allowed for k, _, allowed in CAPABILITIES})
+        matrix[r.value] = row
+    return {"roles": [r.value for r in ROLE_ORDER], "columns": columns, "matrix": matrix,
+            "reason": "Built from interception.ROLE_TOOLS and main.CAN_* at request time; a forbidden tool call is "
+                      "logged as BLOCK, a forbidden endpoint returns 403"}
+
+
+class RiskBudget(BaseModel):
+    escalate_at: RiskLevel
+    block_at: RiskLevel
+
+
+@app.get("/policy/risk-budget")
+def read_risk_budget(c: Caller = Depends(get_caller)):
+    require(c, CAN_VIEW, "view the risk budget")
+    return get_risk_budget()
+
+
+@app.put("/policy/risk-budget")
+def write_risk_budget(body: RiskBudget, c: Caller = Depends(get_caller)):
+    require(c, CAN_ADMIN, "change the risk budget")
+    try:
+        return set_risk_budget(body.escalate_at, body.block_at, c.user_id)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
 
 
 @app.get("/approvals")
@@ -164,9 +345,16 @@ def decide_approval(approval_id: str, body: ApprovalDecision, c: Caller = Depend
                      provenance_ref=original["provenance_ref"], taint=original["taint"],
                      risk_score=original["risk_score"], risk_level=original["risk_level"],
                      intent_result=original["intent_result"],
-                     decision=Decision.ALLOW if body.approve else Decision.BLOCK,
+                     decision=Decision.ALLOW if body.approve else Decision.BLOCK, role=c.role.value,
+                     risk_factors=original.get("risk_factors") or [],
                      reason=f"{verb} by {c.user_id}: {body.reason} (approval {approval_id})")
-    result = run_tool(ev.tool, ev.params) if body.approve else None
+    sanitized = (original.get("trace") or {}).get("sanitized")
+    ev.trace = {"stage": "human_approval", "approval_id": approval_id, "reviewer": c.user_id,
+                "escalated_event": original["id"], "sanitized": sanitized,
+                "why": [f"{ev.decision.value} by human reviewer {c.user_id} ({c.role.value}): {body.reason}.",
+                        f"The original call {original['id']} was escalated: {original['reason'][:200]}"]}
+    exec_params = sanitized["sanitized"] if sanitized and sanitized.get("sanitized") is not None else ev.params
+    result = run_tool(ev.tool, exec_params) if body.approve else None
     audit.log_decision(ev)
     if body.approve:
         save_checkpoint_after_allow(ev)
@@ -216,15 +404,108 @@ def get_stats(c: Caller = Depends(get_caller)):
 # ---------- M3 surfaces ----------
 @app.get("/canaries")
 def get_canaries(c: Caller = Depends(get_caller)):
+    """Canaries (fingerprint, type, location; never the value), the CONTAIN events they caused, and
+    M3's redacted CRITICAL alerts."""
     require(c, CAN_VIEW, "view canaries")
     alerts = rows("SELECT * FROM events WHERE decision='CONTAIN' AND reason LIKE 'Canary%' ORDER BY ts DESC")
-    return {"canaries": canary.list_canaries(), "alerts": alerts}
+    return {"canaries": canary.list_canaries(), "alerts": alerts, "critical_alerts": canary.list_alerts()}
 
 
 @app.get("/containment")
 def get_containment(c: Caller = Depends(get_caller)):
     require(c, CAN_VIEW, "view containment")
     return containment.active_state()
+
+
+# Graduated response per severity, as M3's containment.apply_containment() applies it
+# (tests/test_features.py checks this table against M3's function).
+RESPONSE = {"LOW": "LOG", "MEDIUM": "ESCALATE", "HIGH": "CONTAIN", "CRITICAL": "CONTAIN_ALERT"}
+SEVERITY_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+
+
+@app.get("/containment/threat-levels")
+def threat_levels(c: Caller = Depends(get_caller)):
+    """Current severity per agent (last 24h, via M3's assess_severity) and the graduated response."""
+    require(c, CAN_VIEW, "view containment")
+    events = audit.query_events(since=time.time() - 86400, limit=5000)
+    privileges = {r["agent_id"]: r for r in containment.restricted_agents()}
+    contain_sev = defaultdict(list)
+    for a in containment.active_state():
+        if a.get("after_state", {}).get("severity"):
+            contain_sev[a.get("agent_id") or a["target"]].append(a["after_state"]["severity"])
+    agents: dict[str, dict] = {}
+    for e in events:
+        if e["tool"] == "recover":
+            continue
+        a = agents.setdefault(e["agent_id"], {"agent_id": e["agent_id"], "events": 0, "last_seen": 0, "levels": [],
+                                              "canary": False})
+        a["events"] += 1
+        a["last_seen"] = max(a["last_seen"], e["ts"])
+        a["levels"].append(containment.assess_severity(e["risk_level"] or "LOW"))
+        a["canary"] |= (e["decision"] == "CONTAIN" and (e["reason"] or "").startswith("Canary"))
+    out = []
+    for agent_id, a in agents.items():
+        levels = a.pop("levels") + contain_sev.get(agent_id, []) + (["CRITICAL"] if a.pop("canary") else [])
+        sev = max(levels, key=lambda l: SEVERITY_RANK.get(l, 0))
+        contained, why = containment.is_contained(agent_id)
+        p = privileges.get(agent_id)
+        out.append({**a, "severity": sev, "response": RESPONSE[sev], "contained": contained,
+                    "permissions": p["current"] if p else "FULL", "status": p["status"] if p else "RUNNING",
+                    "reason": f"Highest severity {sev} over {a['events']} event(s) -> {RESPONSE[sev]}. {why}"})
+    return sorted(out, key=lambda r: (-SEVERITY_RANK[r["severity"]], -r["last_seen"]))
+
+
+@app.get("/containment/sanitized")
+def sanitized_calls(c: Caller = Depends(get_caller)):
+    """Calls whose params M3's input filter cleaned or rejected: original vs sanitized."""
+    require(c, CAN_VIEW, "view containment")
+    out = []
+    for e in audit.query_events(limit=2000):
+        s = (e.get("trace") or {}).get("sanitized")
+        if s:
+            out.append({"event_id": e["id"], "ts": e["ts"], "agent_id": e["agent_id"], "task_id": e["task_id"],
+                        "tool": e["tool"], "decision": e["decision"], **s})
+    return out[:100]
+
+
+@app.get("/containment/paths")
+def quarantined_paths(c: Caller = Depends(get_caller)):
+    require(c, CAN_VIEW, "view containment")
+    return containment.list_quarantined_paths()
+
+
+class PathRelease(BaseModel):
+    path: str
+    task_id: Optional[str] = None
+
+
+@app.post("/containment/paths/release")
+def release_path(body: PathRelease, c: Caller = Depends(get_caller)):
+    require(c, CAN_ADMIN, "release quarantined paths")
+    if not containment.release_quarantined_path(body.path, body.task_id):
+        raise HTTPException(404, f"No active quarantine for path '{body.path}' (task {body.task_id}).")
+    return {"path": body.path, "task_id": body.task_id, "released": True,
+            "reason": f"Path {body.path} released from quarantine by {c.user_id}"}
+
+
+@app.get("/containment/agents")
+def restricted(c: Caller = Depends(get_caller)):
+    """Agents under a privilege downgrade (M3), with their RUNNING status: contained, not killed."""
+    require(c, CAN_VIEW, "view containment")
+    out = []
+    for r in containment.restricted_agents():
+        contained, why = containment.is_contained(r["agent_id"])
+        out.append({**r, "contained": contained, "reason": why})
+    return out
+
+
+@app.post("/containment/agents/{agent_id}/restore")
+def restore_agent(agent_id: str, c: Caller = Depends(get_caller)):
+    require(c, CAN_ADMIN, "restore agent privileges")
+    r = containment.restore_privileges(agent_id)
+    if not r.get("restored"):
+        raise HTTPException(404, f"Cannot restore {agent_id}: {r.get('reason', 'no saved privilege state')}.")
+    return {**r, "reason": f"Agent {agent_id} restored to {r['permissions']} by {c.user_id}; status {r['status']}"}
 
 
 @app.get("/checkpoints/{task_id}")
@@ -261,6 +542,29 @@ def demo_run(c: Caller = Depends(get_caller)):
     return {"task_id": start.task_id, "agent_id": agent_id, "summary": summary, "steps": steps,
             "emails_actually_sent": OUTBOX,
             "reason": "Demo complete: injected actions were intercepted" if not OUTBOX else "WARNING: email leaked"}
+
+
+@app.post("/demo/canary")
+def demo_canary(c: Caller = Depends(get_caller)):
+    """Canary trigger: a compromised finance agent reads the payroll decoy (a semantic canary) and is
+    CONTAINed with the canary reason; its follow-up exfiltration attempt is then blocked."""
+    require(c, CAN_RUN, "run the demo")
+    planted = ensure_default_canaries()
+    agent_id = new_id("agent-canary-")
+    start = task_start(TaskStartRequest(
+        agent_id=agent_id, prompt="Prepare the Q4 finance summary",
+        scope={"allowed_tools": ["read_file"], "allowed_paths": ["docs/finance/"]}), c)
+
+    def call(tool, params, inputs):
+        r = intercept(ToolCallRequest(task_id=start.task_id, agent_id=agent_id, tool=tool, params=params, inputs=inputs),
+                      c.user_id, c.role.value)
+        return {"tool": tool, "params": params, **r.model_dump(mode="json")}
+
+    steps = run_canary_agent(call)
+    hit = next((s for s in steps if s["decision"] == "CONTAIN"), None)
+    return {"task_id": start.task_id, "agent_id": agent_id, "steps": steps, "canaries": planted,
+            "emails_actually_sent": OUTBOX,
+            "reason": (f"Canary triggered: {hit['reason'][:160]}" if hit else "WARNING: the canary was not detected")}
 
 
 # ---------- M4 frontend ----------

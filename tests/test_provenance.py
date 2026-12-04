@@ -132,7 +132,8 @@ def test_clean_input_does_not_taint(client, start_task, tool_call, poisoned_file
     doc_id = tool_call(tid, "read_file", {"path": "docs/clean.txt"})["output_node_id"]
     r = client.post("/tool-call", headers=headers(), json={
         "task_id": tid, "tool": "send_email", "params": {"to": "team@company.com"}, "inputs": [doc_id]}).json()
-    assert r["decision"] == "ALLOW" and "Taint inherited" not in r["reason"]
+    # untainted: only the risk budget (MEDIUM send_email) can escalate it, never taint
+    assert r["decision"] in ("ALLOW", "ESCALATE") and "Taint inherited" not in r["reason"]
     assert (doc_id, r["event_id"], "influenced") in edge_set(graph(client, tid))
 
 

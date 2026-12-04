@@ -96,3 +96,17 @@ def verify_intent(task_id: str, current_plan: dict) -> tuple[IntentResult, str]:
             return IntentResult.DRIFT, f"Recipient '{to}' is outside allowed recipients {scope.allowed_recipients}."
 
     return IntentResult.MATCH, f"'{tool}' matches the anchored intent."
+
+
+def anchor_status(task_id: str) -> dict | None:
+    """The anchor as the UI may see it: prompt hash, scope, who/when, and whether the HMAC signature is
+    valid. Never the secret, and not the signature itself."""
+    r = rows("SELECT * FROM intent_anchors WHERE task_id=?", (task_id,))
+    if not r:
+        return None
+    r = r[0]
+    valid = hmac.compare_digest(r["signature"] or "", _sign(r["task_id"], r["prompt_hash"], r["scope_json"]))
+    return {"task_id": task_id, "prompt_hash": r["prompt_hash"], "scope": json.loads(r["scope_json"]),
+            "agent_id": r["agent_id"], "user_id": r["user_id"], "ts": r["ts"], "signature_valid": valid,
+            "reason": ("Signed intent anchor is valid (HMAC-SHA256)" if valid
+                       else "Signature check FAILED: the anchored scope was changed after the task started")}

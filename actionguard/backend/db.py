@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS provenance_edges (
     from_id TEXT, to_id TEXT, relation TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pedges_task ON provenance_edges(task_id);
+CREATE TABLE IF NOT EXISTS policy_settings (
+    key TEXT PRIMARY KEY, value TEXT, updated_by TEXT, ts REAL
+);
 CREATE TABLE IF NOT EXISTS intent_anchors (
     task_id TEXT PRIMARY KEY, ts REAL, agent_id TEXT, user_id TEXT,
     prompt_hash TEXT, scope_json TEXT, signature TEXT
@@ -63,7 +66,9 @@ def get_conn():
 # Columns added after a table was first created: (table, column, type).
 # CREATE TABLE IF NOT EXISTS adds whole new tables (e.g. provenance_*) to an existing
 # database file, but won't add new columns to an existing table: list those here.
-MIGRATIONS = [("approvals", "expires_at", "REAL"), ("events", "latency_ms", "REAL")]
+MIGRATIONS = [("approvals", "expires_at", "REAL"), ("events", "latency_ms", "REAL"),
+              ("events", "chain_hash", "TEXT"), ("events", "role", "TEXT"), ("events", "risk_factors", "TEXT"),
+              ("events", "trace", "TEXT"), ("events", "chain_v", "INTEGER")]
 
 
 def init_db() -> str:

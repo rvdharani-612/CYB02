@@ -75,6 +75,9 @@ class ActionEvent(BaseModel):
     reason: str = ""
     taint: bool = False
     latency_ms: Optional[float] = None      # guard decision time; None for human (approval) decisions
+    role: Optional[str] = None              # caller's role (X-Role) when the decision was made
+    risk_factors: list[RiskFactor] = []     # the risk engine's factors for this call (explainability)
+    trace: dict[str, Any] = {}              # why this decision: stage, floor rule, intent, taint, chains, sanitizer
 
 
 class ProvenanceNode(BaseModel):

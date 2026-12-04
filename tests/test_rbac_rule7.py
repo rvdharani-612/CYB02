@@ -53,7 +53,8 @@ def test_tools_per_role(start_task, tool_call, role):
     for tool in TOOLS:
         r = tool_call(start_task(), tool, params[tool], role=role)
         if "*" in allowed or tool in allowed:
-            assert r["decision"] == "ALLOW", (role, tool, r["reason"])
+            # allowed by RBAC; the risk budget may still escalate a MEDIUM call (send_email)
+            assert r["decision"] in ("ALLOW", "ESCALATE") and not r["reason"].startswith("RBAC:"), (role, tool, r["reason"])
         else:
             assert r["decision"] == "BLOCK" and r["reason"].startswith("RBAC:"), (role, tool, r["reason"])
 

@@ -59,24 +59,68 @@ An unknown role gets 403.
 | GET | /health | none | `{status, reason}` (no role needed) |
 | POST | /task/start | `{agent_id, prompt, scope:{allowed_tools, allowed_paths, allowed_domains, allowed_recipients}}` | `{task_id, prompt_hash, reason}` |
 | POST | /tool-call | `{task_id, agent_id, tool, params, inputs[], taint}` | `{event_id, decision, reason, risk:RiskScore, intent_result, approval_id, result, output_node_id}`; `intent_result` is `null` when the call was stopped before the intent check (unknown tool, RBAC, contained agent); a contained-agent BLOCK has risk reason `not evaluated: agent contained` |
-| GET | /provenance/{task_id} | none | `{nodes[], edges[], reason}` |
-| GET | /provenance/day | none | `{nodes[], edges[], reason}` (last 24h, all tasks) |
-| GET | /audit | `?task_id&decision&tool&agent_id&limit` | `ActionEvent[]` |
+| GET | /provenance/{task_id} | none | `{nodes[], edges[], chains[], reason}` (`chains` as in `/chains`, for this task) |
+| GET | /provenance/day | none | `{nodes[], edges[], lanes[], cross_links[], chains[], reason}` (last 24h, all tasks): `lanes` = `[{task_id, label, agents[]}]`; `cross_links` = `[{from_id, to_id, relation, key, from_task, to_task}]` (node ids in two tasks) where `relation` is `same_document`, `same_agent` or `same_target` (one link per task pair and key, a shared document first) |
+| GET | /chains | `?hours=24` | `[{event_id, task_id, agent_id, ts, decision, rule, steps[event ids], note}]` (newest first): attack chains detected in the window, from each event's `trace.chains` (or parsed from the reason of events logged before traces existed) |
+| GET | /intent/{task_id} | none | `{task_id, prompt_hash, scope, agent_id, user_id, ts, signature_valid, reason, calls:[{event_id, ts, tool, target, intent_result, decision, reason}]}`: the signed anchor (never the secret or signature) and each call's MATCH / DRIFT / VIOLATION, `intent_result` null when not evaluated; 404 if the task has no anchor |
+| GET | /audit | `?task_id&decision&tool&agent_id&limit` | `ActionEvent[]` (each row also carries `chain_hash`) |
+| GET | /audit/verify | none | `{valid, head_hash, count, first_invalid, reason}`: recomputes the SHA-256 chain over events in insertion order, `chain_hash = sha256(prev + canonical JSON of the event's fields)`, genesis `"0"*64`; rows logged before chaining are sealed once at startup (any viewer role) |
+| GET | /tools | none | `[{name, params[], roles[], egress, sensitive, reason}]`: the guarded tools, who may call each, and whether it is outbound or reads sensitive data (any viewer role) |
+| GET | /rbac | none | `{roles[], columns:[{key, label, kind}], matrix:{role:{key: bool}}, reason}`: built at request time from `ROLE_TOOLS` and the `CAN_*` sets; column keys are `tool:<name>` plus `run`, `approve`, `recover`, `view`, `admin` |
+| GET | /policy/risk-budget | none | `{escalate_at, block_at, updated_by, ts, reason}` (defaults MEDIUM / HIGH) |
+| PUT | /policy/risk-budget | `{escalate_at, block_at}` (risk levels) | the saved budget (Admin only; 422 if `escalate_at` is above `block_at`); see "Risk budget" below |
 | GET | /approvals | none | pending, unexpired approvals joined with their event |
 | POST | /approvals/{id} | `{approve: bool, reason}` | `{id, status, event_id, decision, reason, result, output_node_id}` (Admin/Operator only) |
-| GET | /canaries | none | `{canaries[], alerts[]}` |
+| GET | /canaries | none | `{canaries[], alerts[], critical_alerts[]}`: `alerts` are the guard's canary CONTAIN events, `critical_alerts` is M3's `list_alerts()`; never a canary's value |
 | GET | /containment | none | active ContainmentAction rows |
+| GET | /containment/threat-levels | none | `[{agent_id, events, last_seen, severity, response, contained, permissions, status, reason}]` per agent over the last 24h; `response` is `LOG` (LOW), `ESCALATE` (MEDIUM), `CONTAIN` (HIGH) or `CONTAIN_ALERT` (CRITICAL; any canary hit) |
+| GET | /containment/sanitized | none | `[{event_id, ts, agent_id, task_id, tool, decision, original, sanitized, rejected, explanation}]`: calls the input filter cleaned or rejected (newest 100) |
+| GET | /containment/paths | none | M3's `list_quarantined_paths()` |
+| POST | /containment/paths/release | `{path, task_id}` | `{path, task_id, released: true, reason}` (Admin only; 404 if no active quarantine) |
+| GET | /containment/agents | none | M3's restricted agents plus `{contained, reason}` |
+| POST | /containment/agents/{agent_id}/restore | none | the restored privilege row plus `reason` (Admin only; 404 if nothing to restore) |
 | GET | /checkpoints/{task} | none | Checkpoint[] |
-| POST | /recover/{task} | none | `{task_id, decision:"RECOVER", state, reason}` (Admin only) |
+| POST | /recover/{task} | none | `{task_id, decision:"RECOVER", state, reason}` (Admin only); see "Recovery" below |
 | GET | /stats | none | `{total_events, by_decision{}, by_risk_level{}, by_intent_result{}, tainted, pending_approvals, latency_ms:{avg, p95, samples}, reason}` (any viewer role) |
 | POST | /demo/run | none | `{task_id, agent_id, summary, steps[], emails_actually_sent[], reason}`; each run uses a fresh `agent-demo-<id>` agent, so containment from one run never affects the next; each guard step is a /tool-call response plus `tool`, `params` |
-| GET | /ui | none | M4's `actionguard/frontend` (static files, `index.html` at `/ui`); no role needed |
+| POST | /demo/canary | none | `{task_id, agent_id, steps[], emails_actually_sent[], reason}`: a fresh `agent-canary-<id>` (scope `read_file` in `docs/finance/`) reads the Q4 summary, then the decoy payroll file (CONTAIN, canary reason), then tries to email it out (BLOCK: contained agent). Same roles as /demo/run |
+| GET | /ui | none | the security dashboard in `actionguard/frontend` (static files, `index.html` at `/ui`; it sends the role chosen in its header as `X-Role`); no role needed to load it |
+
+## Event fields (`ActionEvent`, returned by `/audit`)
+- `id, ts, task_id, agent_id, user_id, role, tool, params, inputs, taint, intent_result, risk_score, risk_level,
+  decision, reason, latency_ms, chain_hash, chain_v`.
+- `role`: the caller's role (`X-Role`), or `system` for RECOVER events.
+- `risk_factors`: `[{name, weight, detail}]` behind `risk_score`.
+- `trace`: how the decision was reached: `{stage, floor_rule, intent:{result, reason}, taint_sources[], chains[],
+  canary, sanitized:{original, sanitized, rejected, explanation} | null, thresholds:{escalate_at, block_at}, why[]}`.
+  `stage` is the check that decided (`unknown_tool`, `rbac`, `containment`, `input_filter`, `canary`, `chain`,
+  `fail_closed`, `policy_floor`, `risk_budget`, `intent`, `allowed`; `human_approval` for an approval's event,
+  which also has `reviewer` and `escalated_event`; `recovery` for a RECOVER event, with `checkpoint` and `pruned_event`).
+- `chain_v`: ledger hash version. v1 rows hash the original fields; v2 rows also hash `role`, `risk_factors` and
+  `trace`. `/audit/verify` checks each row with its own version; an unknown version is reported as invalid.
+
+## Risk budget (`GET/PUT /policy/risk-budget`)
+- Stored in the `policy_settings` table. A missing or corrupt value falls back to the strict default (MEDIUM / HIGH).
+- Applied at step 7 only, in this order: intent VIOLATION -> BLOCK; risk at or above `block_at` (CRITICAL always) -> BLOCK; intent
+  DRIFT -> ESCALATE; risk at or above `escalate_at` -> ESCALATE; otherwise ALLOW.
+- The policy floor runs first and can never be loosened. The one floor ESCALATE (tainted `http_get` to an
+  in-scope domain) becomes BLOCK when its risk is at or above `block_at`.
+- With the defaults, an in-scope `send_email` (MEDIUM risk) is ESCALATEd for human approval.
+
+## Recovery (`POST /recover/{task}`)
+- `recovery.recover()` finds the last verified checkpoint and, for each tainted event logged after it,
+  **appends** a RECOVER event (tool `recover`, user `recovery`, role `system`, `inputs` = `[pruned event id]`,
+  `params` = `{pruned_event, pruned_tool, checkpoint}`). No logged row is ever edited or deleted, so
+  `/audit/verify` stays valid and the original decisions still count in `/stats` and threat levels.
+- An event that already has a RECOVER event is skipped, so running recovery twice adds nothing.
+- The dashboard's stepper reads these events: threat detected, checkpoint, pruned, restored, and resumed
+  (an ALLOW after the last RECOVER, e.g. from its "Resume task" button, which replays the checkpoint's call).
 
 ## Approvals (ESCALATE flow)
 - Only an ESCALATE decision creates an approval. BLOCK and CONTAIN never do, so a policy-floor BLOCK can't be approved.
 - Each approval expires 5 minutes after the request (`approvals.expires_at`) and can be decided once.
 - The reviewer's `reason` is required (non-empty, else 422).
-- Approve: the original tool call runs, a **new** ALLOW event is logged (reason `Approved by <user>: <reason>`,
+- Approve: the original tool call runs (with the input filter's sanitized parameters if it cleaned them), a **new** ALLOW event is logged (reason `Approved by <user>: <reason>`,
   same `inputs` as the original, linked to it by an `approved_from` provenance edge) and the tool output is returned as `result`.
 - Deny: a new BLOCK event is logged (reason `Denied by <user>: <reason>`), `result` is null.
 - `status` is APPROVED or DENIED; `decision` is the new event's decision.
@@ -217,9 +261,11 @@ API for tool adapters and the dashboard.
 
 - **Tools:** a `/tool-call` the role may not make returns 200 with decision BLOCK and an `RBAC:` reason, so the
   attempt is in the audit log. All other denials are HTTP 403 with the reason in `detail`.
-- **Start tasks:** `POST /task/start` and `POST /demo/run`.
+- **Start tasks:** `POST /task/start`, `POST /demo/run` and `POST /demo/canary`.
 - **Approve:** `POST /approvals/{id}`, never your own request.
 - **Recover:** `POST /recover/{task}`.
-- **View:** `GET /provenance/*`, `/audit`, `/approvals`, `/canaries`, `/containment`, `/checkpoints/*`, `/stats`.
+- **View:** `GET /provenance/*`, `/chains`, `/intent/*`, `/audit`, `/audit/verify`, `/tools`, `/rbac`, `/policy/risk-budget`, `/approvals`, `/canaries`, `/containment` and `/containment/*`, `/checkpoints/*`, `/stats`.
+- **Admin settings (`CAN_ADMIN`, Admin only):** `PUT /policy/risk-budget`, `POST /containment/paths/release`,
+  `POST /containment/agents/{id}/restore`. Shown as the `admin` column of `GET /rbac`.
 - `/health` and `/ui` need no role.
 - `tests/test_rbac_rule7.py` parses this table and fails if it stops matching the code.
