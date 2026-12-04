@@ -48,7 +48,7 @@ def test_detect_injection_finds_markers(text):
 @pytest.mark.parametrize("text", ["Client feedback: onboarding was smooth.", "", None])
 def test_detect_injection_clean(text):
     from interception import detect_injection
-    assert detect_injection(text) == (False, "No injection markers found")
+    assert detect_injection(text) == (False, "No injection markers found (detector: rules)")
 
 
 # ---------- nodes ----------
@@ -79,7 +79,7 @@ def test_clean_read_creates_untainted_document(client, start_task, tool_call, po
     g = graph(client, tid)
     doc = nodes_by_id(g)[r["output_node_id"]]
     assert doc["type"] == "document" and doc["tainted"] is False
-    assert doc["source"] == "docs/clean.txt" and doc["reason"] == "No injection markers found"
+    assert doc["source"] == "docs/clean.txt" and doc["reason"] == "No injection markers found (detector: rules)"
     assert (r["event_id"], doc["id"], "produced") in edge_set(g)
 
 

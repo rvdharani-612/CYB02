@@ -3,3 +3,7 @@ uvicorn[standard]>=0.29.0
 pytest>=8.0.0
 httpx>=0.27.0
 pydantic>=2.0.0
+
+# Optional Google services (used only when GEMINI_API_KEY / GOOGLE_CLOUD_PROJECT are set)
+google-genai>=3.7.0
+google-cloud-logging>=3.17.2

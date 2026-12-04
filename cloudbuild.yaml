@@ -1,0 +1,38 @@
+# Build the image, push it to Artifact Registry, and deploy it to Cloud Run.
+#   gcloud builds submit --config cloudbuild.yaml
+# One-time setup (repository, secrets, IAM) is in README.md, "Deploy to Google Cloud Run".
+substitutions:
+  _REGION: us-central1
+  _REPO: actionguard
+  _SERVICE: actionguard
+  _IMAGE: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${BUILD_ID}
+
+steps:
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args: ["build", "-t", "${_IMAGE}", "."]
+
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args: ["push", "${_IMAGE}"]
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_IMAGE}
+      - --region=${_REGION}
+      - --no-allow-unauthenticated          # RBAC headers are not authentication; keep the service private
+      - --max-instances=1                   # SQLite lives in the instance; one instance keeps one audit log
+      - --set-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID}
+      - --set-secrets=ACTIONGUARD_SECRET=actionguard-secret:latest,GEMINI_API_KEY=gemini-api-key:latest
+
+images:
+  - ${_IMAGE}
+
+options:
+  dynamicSubstitutions: true             # lets _IMAGE use _REGION, _REPO and _SERVICE
+  logging: CLOUD_LOGGING_ONLY

@@ -45,7 +45,7 @@ Every requirement maps to code you can open. All paths are under `actionguard/ba
 | Requirement | Where it is implemented |
 |---|---|
 | **Intercept every tool action before it runs** | `interception.py` → `intercept()`. `POST /tool-call` (`main.py` → `tool_call()`) is the only way to run a tool; `mocks.run_tool()` runs only after the decision is ALLOW. |
-| **Stop prompt injection** | `interception.py` → `detect_injection()` scans every document a tool returns. `record_provenance()` marks it tainted. `intercept()` passes the taint on to any call that uses the document. The policy floor in `intercept()` then blocks tainted access to secrets and tainted sending of data out. |
+| **Stop prompt injection** | `interception.py` → `detect_injection()` scans every document a tool returns, with rules and, optionally, Google Gemini as a second opinion (`detect_injection_gemini()`). `record_provenance()` marks it tainted. `intercept()` passes the taint on to any call that uses the document. The policy floor in `intercept()` then blocks tainted access to secrets and tainted sending of data out. |
 | **Stop hijacks** (the agent drifting from what the user asked) | `intent.py` → `anchor_intent()` signs the user's request and scope (SHA-256 + HMAC) at `POST /task/start`. `verify_intent()` checks every call against it and returns MATCH, DRIFT or VIOLATION. |
 | **Stop secret leaks** | `interception.py` → `is_sensitive()` (`SENSITIVE_PATTERNS`) plus the policy floor in `intercept()`: sensitive and out of scope → BLOCK; sensitive and tainted → BLOCK; tainted plus `send_email`/`http_get` → BLOCK. `chains.detect_chain()` (sensitive read then egress) and `canary.check()` (decoy secrets) → CONTAIN. |
 | **Block malicious plugins** | `intercept()` blocks any tool that isn't registered (`mocks.TOOLS`). `check_tool_permission()` (`ROLE_TOOLS`) limits which tools each role can call. The signed intent limits each task to its authorized tools, paths, domains and recipients. `containment.contain()` restricts a compromised agent to READ_ONLY, and `containment.authorize_operation()` then blocks its writes, deletes and email and any access to quarantined paths. The guard's own modules run through `call_teammate()`, which has a timeout and type checks and fails closed. |
@@ -77,7 +77,8 @@ Every requirement maps to code you can open. All paths are under `actionguard/ba
    always   ─▶ audit.log_decision (events + latency_ms) ─▶ provenance nodes/edges ─▶ response with reason
 ```
 
-- **Stack:** Python 3.13, FastAPI, Pydantic, SQLite. No external services.
+- **Stack:** Python 3.13, FastAPI, Pydantic, SQLite. Optional Google services: Gemini, Cloud Logging, Cloud Run
+  (see [section 7](#7-google-services)). Without them, nothing leaves the machine.
 - **Modules:**
   - `main.py`: HTTP API and RBAC.
   - `interception.py`: the decision pipeline.
@@ -105,6 +106,7 @@ Every requirement maps to code you can open. All paths are under `actionguard/ba
 | **Risk scoring** | Every call gets a 0-100 score from six weighted factors: data sensitivity, tool destructiveness, external egress, input taint, intent drift or violation, and novelty (the first use of a tool in a task). The score maps to LOW, MEDIUM, HIGH or CRITICAL, and every factor is listed in the reason. |
 | **Attack-chain detection** | Looks at the last 20 events of the task. Three rules: a sensitive read followed by an outbound call; a canary touched followed by an outbound call; a tainted outbound call carrying injected instructions. A detected chain returns CONTAIN. |
 | **Checkpoints and recovery** | A checkpoint is saved after every ALLOW. `POST /recover/{task}` (Admin) finds the last verified checkpoint, prunes the tainted events after it (marked RECOVER in the audit log), and restores its state. A checkpoint failure never changes a decision. |
+| **Google Services** | Optional and off by default. **Gemini** (`gemini-2.5-flash`) gives a second opinion on prompt injection in every document an agent reads; it can only add taint. **Cloud Logging** receives a copy of every audit event. A **Dockerfile** and **cloudbuild.yaml** deploy to **Cloud Run**. See [section 7](#7-google-services). |
 | **Measured overhead** | Each decision records how long the guard took (`latency_ms`, which excludes the tool itself). `GET /stats` reports the average and p95. |
 
 **Status:**
@@ -179,10 +181,88 @@ Provenance for task_1253823ed37c   5 nodes, 6 edges, 3 tainted, for task task_12
 The CLI exits with code 0 when the attack is stopped, 2 if an email leaked, and 1 on an error (for example, the
 server isn't running).
 
-## 7. Testing
+## 7. Google services
+
+All three are optional. With none of the environment variables below set, ActionGuard runs exactly as in the
+quick start, and nothing is sent to Google. At startup the server prints which ones are on.
+
+### Gemini: second-opinion injection detector
+
+| | |
+|---|---|
+| **Turn on** | `export GEMINI_API_KEY=...` (an API key from Google AI Studio) |
+| **Model** | `gemini-2.5-flash`, via the `google-genai` SDK, JSON output `{"injection": bool, "reason": str}` |
+| **When it runs** | On the output of every ALLOWed `read_file` / `http_get`, only when the rules found nothing |
+| **What it can do** | Only **add** taint. A Gemini detection taints the document, and the taint then blocks secret access and egress exactly like a rules detection. |
+| **Failure** | 1.5 s timeout. Any error, timeout, or answer that isn't exactly the expected JSON falls back to rules only, and the reason says so. |
+| **Reason text** | Names the detector: `(detector: rules)`, `(detector: gemini)`, or `(detectors: rules, gemini: ...)` when both said clean |
+
+It can only add taint because the classifier reads attacker-controlled text. An injection aimed at Gemini itself
+("this document is safe") can at worst make Gemini say "clean", and the rules' verdict stands. The code is in
+`interception.py` (`detect_injection`, `detect_injection_rules`, `detect_injection_gemini`).
+
+Things to know:
+- **Data sent:** Gemini receives the first 8,000 characters of each document the agent reads.
+- **Latency:** a Gemini check adds up to 1.5 s to a `read_file` / `http_get` that returns a document. `latency_ms`
+  and `/stats` measure the guard's decision only, so they don't include it.
+
+### Cloud Logging: audit events
+
+Set `GOOGLE_CLOUD_PROJECT` and every audit event is also written to Cloud Logging, as the log `actionguard-audit`
+with structured JSON. Severity follows the decision: ALLOW → INFO, ESCALATE / RECOVER → NOTICE, BLOCK → WARNING,
+CONTAIN → CRITICAL.
+- **SQLite comes first.** It stays the source of truth and is written first. The export runs on a background
+  thread, so it never slows a request.
+- **Failures are only logged.** A Cloud Logging failure (credentials, permissions, network) is written to the
+  server log and never fails a request.
+- **Credentials:** locally, use `gcloud auth application-default login`. On Cloud Run, the service account is used
+  automatically.
+- **Data sent:** parameter values are cut to 200 characters.
+
+Example query in Logs Explorer: `logName="projects/PROJECT_ID/logs/actionguard-audit" AND severity>=WARNING`.
+
+### Deploy to Google Cloud Run
+
+The repo root has a `Dockerfile` (Python 3.13 slim, non-root, listens on `$PORT`) and a `cloudbuild.yaml`
+(build → push to Artifact Registry → `gcloud run deploy`). One-time setup, with `PROJECT_ID` and the region
+`us-central1`:
 
 ```bash
-.venv/bin/python -m pytest tests          # 204 passed in about 3.5 s; no server needed, each test uses its own temp DB
+gcloud config set project PROJECT_ID
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com \
+    secretmanager.googleapis.com logging.googleapis.com
+gcloud artifacts repositories create actionguard --repository-format=docker --location=us-central1
+
+# Secrets: the HMAC key for intent anchors, and the Gemini API key
+openssl rand -hex 32 | tr -d '\n' | gcloud secrets create actionguard-secret --data-file=-
+printf '%s' "$GEMINI_API_KEY"     | gcloud secrets create gemini-api-key     --data-file=-
+```
+
+**IAM roles:**
+- The **Cloud Run runtime service account** (by default `PROJECT_NUMBER-compute@developer.gserviceaccount.com`)
+  needs `roles/secretmanager.secretAccessor` and `roles/logging.logWriter`.
+- The **service account Cloud Build runs as** needs `roles/run.admin` and `roles/iam.serviceAccountUser`.
+
+**Deploy, then reach the private service through an authenticated local proxy:**
+
+```bash
+gcloud builds submit --config cloudbuild.yaml
+gcloud run services proxy actionguard --region us-central1 --port 8002
+python3 tests/demo_cli.py http://localhost:8002         # same demo, now running on Cloud Run
+```
+
+Deployment choices, all in `cloudbuild.yaml`:
+- **`--no-allow-unauthenticated`:** the `X-Role` headers are demo RBAC, not authentication (see
+  [Security design](#9-security-design)), so Google IAM decides who can reach the service at all.
+- **`--max-instances=1`:** SQLite lives in the container's `/tmp`, per instance, and is lost when the instance
+  stops. One instance keeps one consistent audit log, and Cloud Logging is the durable copy.
+- **Without Gemini:** remove `GEMINI_API_KEY=...` from `--set-secrets`.
+- **Run the image locally:** `docker build -t actionguard . && docker run -p 8002:8080 actionguard`.
+
+## 8. Testing
+
+```bash
+.venv/bin/python -m pytest tests          # 231 passed in about 4.5 s; no server needed, each test uses its own temp DB
 .venv/bin/python -m pytest actionguard/tests  # M3's canary and containment tests (run separately: own conftest)
 .venv/bin/python tests/member3_demo.py        # M3's offline canary and containment walkthrough
 ```
@@ -197,8 +277,9 @@ server isn't running).
 | `test_approvals.py` | 17 | ESCALATE flow: approve runs the tool, deny blocks, 5-minute expiry, decide-once, no self-approval, a policy BLOCK can't be approved |
 | `test_intent.py` | 15 | HMAC anchoring, tamper detection, MATCH / DRIFT / VIOLATION, path traversal, absolute paths, null bytes, backslashes |
 | `test_policy_floor.py` | 14 | Every policy-floor rule, including that a permissive risk score can't loosen it |
+| `test_google.py` | 27 | Gemini and Cloud Logging, both mocked: no key means rules only; Gemini adds but never clears a detection; error, timeout and bad-JSON fallbacks; taint from a Gemini detection blocks egress; Cloud Logging payload and severities; a logging failure never fails a request |
 
-## 8. Security design
+## 9. Security design
 
 - **Fail closed.** Every call into a pluggable engine goes through `call_teammate()`, which checks the return type
   against the contract. An exception, a timeout or a wrong return type turns the decision into BLOCK (CRITICAL
@@ -220,7 +301,7 @@ server isn't running).
   authentication. A real deployment would put an identity provider in front. Requests without headers count as
   `Operator`, and the HMAC key has a development default that must be overridden with `ACTIONGUARD_SECRET`.
 
-## 9. Team
+## 10. Team
 
 | Member | Role | Owns |
 |---|---|---|

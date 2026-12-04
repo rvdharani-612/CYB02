@@ -45,7 +45,14 @@ def require(caller: Caller, allowed: set, action: str) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     print(init_db())
+    print("Gemini injection detector:", "on" if os.environ.get("GEMINI_API_KEY") else "off (GEMINI_API_KEY not set)")
+    print("Cloud Logging export:", f"on (project {os.environ['GOOGLE_CLOUD_PROJECT']})"
+          if os.environ.get("GOOGLE_CLOUD_PROJECT") else "off (GOOGLE_CLOUD_PROJECT not set)")
     yield
+    try:   # send any queued audit events before the container stops (Cloud Run sends SIGTERM)
+        audit.flush_cloud_logging()
+    except Exception as e:  # noqa: BLE001
+        print(f"Cloud Logging flush failed: {e}")
 
 
 app = FastAPI(title="ActionGuard - Runtime Security Firewall for Autonomous AI Agents", lifespan=lifespan)

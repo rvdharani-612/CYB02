@@ -22,6 +22,9 @@ def main(tmp_path_factory):
 def fresh_state(main, tmp_path, monkeypatch):
     """Each test gets its own empty database and an empty mock outbox."""
     import db, mocks
+    # Never reach real Google services from tests, whatever the developer's shell has set.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test.db"))
     db.init_db()
     mocks.OUTBOX.clear()
