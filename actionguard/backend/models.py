@@ -74,6 +74,7 @@ class ActionEvent(BaseModel):
     decision: Decision = Decision.ALLOW
     reason: str = ""
     taint: bool = False
+    latency_ms: Optional[float] = None      # guard decision time; None for human (approval) decisions
 
 
 class ProvenanceNode(BaseModel):

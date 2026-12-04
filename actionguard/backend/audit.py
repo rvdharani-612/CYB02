@@ -8,11 +8,13 @@ from models import ActionEvent, ProvenanceEdge, ProvenanceNode
 
 def log_decision(event: ActionEvent) -> str:
     execute(
-        "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO events (id, ts, task_id, agent_id, user_id, tool, params, inputs, provenance_ref, "
+        "risk_score, risk_level, intent_result, decision, reason, taint, latency_ms) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (event.id, event.ts, event.task_id, event.agent_id, event.user_id, event.tool,
          dumps(event.params), dumps(event.inputs), event.provenance_ref,
          event.risk_score, event.risk_level.value, event.intent_result.value,
-         event.decision.value, event.reason, int(event.taint)),
+         event.decision.value, event.reason, int(event.taint), event.latency_ms),
     )
     return f"Logged {event.decision.value} for {event.tool} ({event.id})"
 

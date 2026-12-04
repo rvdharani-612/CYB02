@@ -1,19 +1,23 @@
 """Interception layer. Owner: M1.
 Pipeline for every tool call:
   RBAC -> containment check -> intent verify -> canary (M3) -> risk (M2) + chains (M2)
-  -> policy floor -> decision -> containment / approval -> audit log -> execute tool only if ALLOW.
+  -> policy floor -> decision -> containment / approval -> audit log -> execute tool only if ALLOW
+  -> checkpoint (M2).
 The policy floor is enforced here, independent of risk.py: M2's score can only make a
 decision stricter, never looser.
+Every teammate call runs on a shared thread pool with a 200 ms timeout and its return type
+checked; an error, a timeout or a wrong type fails closed (BLOCK), naming the module.
 Every path sets a human-readable reason (Rule 7)."""
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
-import audit, canary, chains, containment, risk
+import audit, canary, chains, containment, recovery, risk
 from db import dumps, execute
 from intent import verify_intent
 from mocks import TOOLS, run_tool
-from models import (ActionEvent, Decision, IntentResult, ProvenanceEdge, ProvenanceNode, RiskLevel,
-                    RiskScore, Role, ToolCallRequest, ToolCallResponse, new_id)
+from models import (ActionEvent, Checkpoint, ContainmentAction, Decision, IntentResult, ProvenanceEdge,
+                    ProvenanceNode, RiskLevel, RiskScore, Role, ToolCallRequest, ToolCallResponse, new_id)
 
 
 # ---------------- RBAC: which role may call which tool ----------------
@@ -102,11 +106,105 @@ def check_tool_permission(role, tool: str) -> tuple[bool, str]:
 
 
 def _safe(fn, fallback, label):
-    """Teammate modules must never crash the guard. On error -> fail closed."""
+    """Run fn; on any exception return fallback(reason) instead of crashing the guard."""
     try:
         return fn()
     except Exception as e:  # noqa: BLE001
         return fallback(f"{label} error: {e}")
+
+
+# ---------------- Teammate calls: timeout + return-type contract ----------------
+TEAMMATE_TIMEOUT_S = 0.2
+_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="actionguard-teammate")
+
+
+class TeammateFailure(Exception):
+    """A teammate module raised, timed out, or broke its return-type contract."""
+
+
+def _is_tuple(out, n: int) -> str | None:
+    if not isinstance(out, tuple) or len(out) != n:
+        return f"{type(out).__name__} {out!r:.80}, expected a {n}-tuple"
+    return None
+
+
+def _reason_ok(r) -> str | None:
+    return None if isinstance(r, str) and r.strip() else f"reason {r!r:.40} (must be a non-empty str)"
+
+
+# Each returns None when the value matches API_CONTRACT.md, else what is wrong with it.
+# tests/test_contracts.py uses these same checks, so the guard and the contract tests agree.
+def check_risk_result(out) -> str | None:
+    if not isinstance(out, RiskScore):
+        return f"{type(out).__name__}, expected RiskScore"
+    if not 0 <= out.score <= 100:
+        return f"score {out.score}, expected 0-100"
+    return _reason_ok(out.reason)
+
+
+def check_canary_result(out) -> str | None:
+    if (bad := _is_tuple(out, 3)):
+        return bad
+    hit, canary_id, reason = out
+    if not isinstance(hit, bool):
+        return f"hit {hit!r}, expected bool"
+    if not (canary_id is None or isinstance(canary_id, str)) or (hit and not canary_id):
+        return f"canary_id {canary_id!r}, expected str when hit (else str or None)"
+    return _reason_ok(reason)
+
+
+def check_chain_result(out) -> str | None:
+    if (bad := _is_tuple(out, 2)):
+        return bad
+    if not isinstance(out[0], bool):
+        return f"is_chain {out[0]!r}, expected bool"
+    return _reason_ok(out[1])
+
+
+def check_is_contained_result(out) -> str | None:
+    return check_chain_result(out)
+
+
+def check_contain_result(out) -> str | None:
+    if (bad := _is_tuple(out, 2)):
+        return bad
+    if not isinstance(out[0], ContainmentAction):
+        return f"{type(out[0]).__name__}, expected ContainmentAction"
+    return _reason_ok(out[1])
+
+
+def check_save_checkpoint_result(out) -> str | None:
+    if (bad := _is_tuple(out, 2)):
+        return bad
+    if not isinstance(out[0], Checkpoint):
+        return f"{type(out[0]).__name__}, expected Checkpoint"
+    return _reason_ok(out[1])
+
+
+def call_teammate(label: str, fn, check):
+    """Run a teammate function on the shared pool with a timeout and a return-type check.
+    Raises TeammateFailure (with a reason naming the module) instead of returning a bad value."""
+    fut = _POOL.submit(fn)
+    try:
+        out = fut.result(timeout=TEAMMATE_TIMEOUT_S)
+    except FutureTimeout:
+        fut.cancel()
+        raise TeammateFailure(f"{label} timed out after {TEAMMATE_TIMEOUT_S * 1000:.0f} ms") from None
+    except Exception as e:  # noqa: BLE001
+        raise TeammateFailure(f"{label} raised {type(e).__name__}: {e}") from None
+    problem = check(out)
+    if problem:
+        raise TeammateFailure(f"{label} returned {problem}")
+    return out
+
+
+def save_checkpoint_after_allow(ev: ActionEvent) -> str:
+    """Checkpoint state after an ALLOW. Never raises and never changes the decision."""
+    state = {"last_event_id": ev.id, "tool": ev.tool, "params": ev.params}
+    return _safe(lambda: call_teammate("recovery.save_checkpoint (M2)",
+                                       lambda: recovery.save_checkpoint(ev.task_id, state),
+                                       check_save_checkpoint_result)[1],
+                 lambda m: f"checkpoint not saved: {m}", "recovery")
 
 
 def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse:
@@ -129,17 +227,24 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
         ev.decision, ev.reason = decision, reason
         ev.risk_score, ev.risk_level = rs.score, rs.level
         if decision == Decision.CONTAIN:
-            _, r = _safe(lambda: containment.contain(ev, reason), lambda m: (None, m), "containment")
+            try:   # the decision stays CONTAIN (tool never runs) even if M3's contain() fails
+                _, r = call_teammate("containment.contain (M3)", lambda: containment.contain(ev, reason),
+                                     check_contain_result)
+            except TeammateFailure as f:
+                r = f"containment failed: {f}"
             ev.reason += f" | {r}"
         if decision == Decision.ESCALATE:
             approval_id = new_id("apr_")
             execute("INSERT INTO approvals (id, ts, event_id, task_id, expires_at) VALUES (?,?,?,?,?)",
                     (approval_id, ev.ts, ev.id, ev.task_id, ev.ts + APPROVAL_TTL_SECONDS))
+        ev.latency_ms = round((time.perf_counter() - t0) * 1000, 3)   # guard overhead, excludes the tool
         result = run_tool(ev.tool, ev.params) if decision == Decision.ALLOW else None
         if reasons and reasons[0].startswith("Taint inherited") and reasons[0] not in ev.reason:
             ev.reason += f" | {reasons[0]}"
-        ev.reason += f" ({(time.perf_counter() - t0) * 1000:.1f} ms)"
+        ev.reason += f" ({ev.latency_ms:.1f} ms)"
         audit.log_decision(ev)
+        if decision == Decision.ALLOW:
+            save_checkpoint_after_allow(ev)
         output_node_id = record_provenance(ev, result)
         return ToolCallResponse(event_id=ev.id, decision=decision, reason=ev.reason, risk=rs,
                                 intent_result=ev.intent_result, approval_id=approval_id, result=result,
@@ -154,29 +259,34 @@ def intercept(req: ToolCallRequest, user_id: str, role: str) -> ToolCallResponse
     if not ok:
         return finish(Decision.BLOCK, why)
 
-    # 2. agent already quarantined?
-    contained, why = _safe(lambda: containment.is_contained(req.agent_id), lambda m: (False, m), "containment")
-    if contained:
-        return finish(Decision.BLOCK, why)
+    try:
+        # 2. agent already quarantined? (M3)
+        contained, why = call_teammate("containment.is_contained (M3)",
+                                       lambda: containment.is_contained(req.agent_id), check_is_contained_result)
+        if contained:
+            return finish(Decision.BLOCK, why)
 
-    # 3. intent
-    ev.intent_result, intent_reason = verify_intent(req.task_id, {"tool": req.tool, "params": req.params})
-    reasons.append(f"Intent {ev.intent_result.value}: {intent_reason}")
+        # 3. intent
+        ev.intent_result, intent_reason = verify_intent(req.task_id, {"tool": req.tool, "params": req.params})
+        reasons.append(f"Intent {ev.intent_result.value}: {intent_reason}")
 
-    # 4. canary (M3) - a touched canary is proof of compromise
-    hit, _, why = _safe(lambda: canary.check(ev), lambda m: (False, None, m), "canary")
-    if hit:
-        return finish(Decision.CONTAIN, f"{why}. " + " ".join(reasons))
+        # 4. canary (M3) - a touched canary is proof of compromise
+        hit, _, why = call_teammate("canary.check (M3)", lambda: canary.check(ev), check_canary_result)
+        if hit:
+            return finish(Decision.CONTAIN, f"{why}. " + " ".join(reasons))
 
-    # 5. risk + chains (M2)
-    history = audit.query_events(task_id=req.task_id, limit=50)
-    rs = _safe(lambda: risk.score(ev, {"intent_result": ev.intent_result,
-                                       "intent_reason": intent_reason, "history": history}),
-               lambda m: RiskScore(score=100, level=RiskLevel.CRITICAL, reason=m), "risk")
-    reasons.append(f"Risk {rs.level.value} ({rs.score:.0f}): {rs.reason}")
-    is_chain, why = _safe(lambda: chains.detect_chain(req.task_id, ev, history), lambda m: (False, m), "chains")
-    if is_chain:
-        return finish(Decision.CONTAIN, f"Attack chain detected: {why}. " + " ".join(reasons))
+        # 5. risk + chains (M2)
+        history = audit.query_events(task_id=req.task_id, limit=50)
+        context = {"intent_result": ev.intent_result, "intent_reason": intent_reason, "history": history}
+        rs = call_teammate("risk.score (M2)", lambda: risk.score(ev, context), check_risk_result)
+        reasons.append(f"Risk {rs.level.value} ({rs.score:.0f}): {rs.reason}")
+        is_chain, why = call_teammate("chains.detect_chain (M2)",
+                                      lambda: chains.detect_chain(req.task_id, ev, history), check_chain_result)
+        if is_chain:
+            return finish(Decision.CONTAIN, f"Attack chain detected: {why}. " + " ".join(reasons))
+    except TeammateFailure as f:
+        rs = RiskScore(score=100, level=RiskLevel.CRITICAL, reason=f"Fail closed: {f}")
+        return finish(Decision.BLOCK, f"Fail closed: {f}. " + " ".join(reasons))
 
     # 6. policy floor (checked before the risk-based decision; risk.py cannot loosen it)
     msg = " ".join(reasons)

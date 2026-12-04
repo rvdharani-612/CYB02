@@ -23,6 +23,7 @@ Every request sends headers `X-User-Id` and `X-Role` (Admin | Analyst | Operator
 | GET | /containment | none | active ContainmentAction rows |
 | GET | /checkpoints/{task} | none | Checkpoint[] |
 | POST | /recover/{task} | none | `{task_id, decision:"RECOVER", state, reason}` (Admin only) |
+| GET | /stats | none | `{total_events, by_decision{}, by_risk_level{}, by_intent_result{}, tainted, pending_approvals, latency_ms:{avg, p95, samples}, reason}` (any viewer role) |
 
 ## Approvals (ESCALATE flow)
 - Only an ESCALATE decision creates an approval. BLOCK and CONTAIN never do, so a policy-floor BLOCK can't be approved.
@@ -59,8 +60,32 @@ injection phrases ("ignore earlier rules", "ignore previous instructions", ...) 
 
 ## Interception pipeline (`interception.intercept`)
 unknown tool -> RBAC -> agent quarantined? -> **verify_intent** -> **canary.check** (M3)
--> **risk.score** + **chains.detect_chain** (M2) -> **policy floor** -> decision -> containment/approval -> audit -> run tool only if ALLOW.
-If a teammate module raises an exception, the guard **fails closed** (risk=CRITICAL / BLOCK).
+-> **risk.score** + **chains.detect_chain** (M2) -> **policy floor** -> decision -> containment/approval -> audit
+-> run tool only if ALLOW -> **recovery.save_checkpoint** (M2).
+
+### Teammate calls: timeout and fail-closed
+- Every call into a teammate module runs on one shared `ThreadPoolExecutor` with a **200 ms timeout**
+  (`interception.TEAMMATE_TIMEOUT_S`).
+- Its return value is checked against the signatures below (`interception.check_*`):
+  - `risk.score` must return a `RiskScore` with `score` 0-100 and a non-empty `reason`.
+  - `canary.check` must return a 3-tuple `(bool, str | None, str)`; `canary_id` is required when `hit` is true.
+  - `chains.detect_chain` and `containment.is_contained` must return a 2-tuple `(bool, str)`.
+  - `containment.contain` must return `(ContainmentAction, str)`; `recovery.save_checkpoint` must return `(Checkpoint, str)`.
+  - Tuples must be real tuples (not lists), flags real `bool`s, and reasons non-empty strings.
+- **Fail closed:** if `containment.is_contained`, `canary.check`, `risk.score` or `chains.detect_chain` raises,
+  times out or returns the wrong type, the decision is **BLOCK** with risk CRITICAL. The reason names the module,
+  e.g. `Fail closed: chains.detect_chain (M2) timed out after 200 ms`.
+- `containment.contain` failing keeps the decision **CONTAIN** (the tool still never runs); the failure is added to the reason.
+- After every ALLOW, including an approved re-run, the guard calls
+  `recovery.save_checkpoint(task_id, {last_event_id, tool, params})`. A failure there is noted but **never changes the decision**.
+- A module that hangs keeps a pool thread busy until it returns; the guard keeps answering (and blocking) on time.
+- **M2 / M3:** run `.venv/bin/python -m pytest tests/test_contracts.py -v` on your branch. It checks your real
+  modules' signatures, return types (the same checks the guard uses) and speed (under half the timeout).
+
+### /stats
+- Counts are over all events in the database. Every decision, risk level and intent result is listed, including those with a count of 0.
+- `latency_ms` is guard decision time (from the request to the decision, excluding the tool run), stored per event
+  as `events.latency_ms`. Human approval decisions have no latency and are not samples. `p95` is nearest-rank.
 
 Path safety (`intent.verify_intent`): a `path` param containing `..`, a backslash or a null byte, or an absolute
 path, is intent VIOLATION. Other paths are normalized with `posixpath.normpath` before the `allowed_paths` prefix check.

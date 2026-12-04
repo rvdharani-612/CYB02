@@ -9,9 +9,11 @@ from fastapi.middleware.cors import CORSMiddleware
 import audit, canary, containment, recovery
 from db import execute, init_db, rows
 from intent import anchor_intent
-from interception import intercept, record_provenance
+from interception import (TeammateFailure, call_teammate, check_is_contained_result, intercept,
+                          record_provenance, save_checkpoint_after_allow)
 from mocks import OUTBOX, run_mock_agent, run_tool
-from models import (ActionEvent, ApprovalDecision, Decision, ProvenanceNode, Role, TaskStartRequest,
+from models import (ActionEvent, ApprovalDecision, Decision, IntentResult, ProvenanceNode, RiskLevel, Role,
+                    TaskStartRequest,
                     TaskStartResponse, ToolCallRequest, ToolCallResponse, new_id)
 
 # ---------------- RBAC middleware (headers: X-User-Id, X-Role) ----------------
@@ -128,7 +130,12 @@ def decide_approval(approval_id: str, body: ApprovalDecision, c: Caller = Depend
                                  f"5 minutes of the request. Re-run the tool call to get a new one.")
 
     if body.approve:
-        contained, why = containment.is_contained(original["agent_id"])
+        try:
+            contained, why = call_teammate("containment.is_contained (M3)",
+                                           lambda: containment.is_contained(original["agent_id"]),
+                                           check_is_contained_result)
+        except TeammateFailure as f:
+            raise HTTPException(409, f"Cannot approve, failing closed: {f}.")
         if contained:
             raise HTTPException(409, f"Cannot approve: {why}.")
 
@@ -150,10 +157,49 @@ def decide_approval(approval_id: str, body: ApprovalDecision, c: Caller = Depend
                      reason=f"{verb} by {c.user_id}: {body.reason} (approval {approval_id})")
     result = run_tool(ev.tool, ev.params) if body.approve else None
     audit.log_decision(ev)
+    if body.approve:
+        save_checkpoint_after_allow(ev)
     output_node_id = record_provenance(ev, result, link_from=original["id"],
                                        relation="approved_from" if body.approve else "denied_from")
     return {"id": approval_id, "status": status, "event_id": ev.id, "decision": ev.decision.value,
             "reason": ev.reason, "result": result, "output_node_id": output_node_id}
+
+
+# ---------- stats ----------
+def _p95(values: list[float]) -> float | None:
+    """Nearest-rank 95th percentile."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[max(0, -(-95 * len(ordered) // 100) - 1)]
+
+
+@app.get("/stats")
+def get_stats(c: Caller = Depends(get_caller)):
+    require(c, CAN_VIEW, "view stats")
+
+    def counts(col: str, keys) -> dict:
+        found = {r["k"]: r["n"] for r in rows(f"SELECT {col} AS k, COUNT(*) AS n FROM events GROUP BY {col}")}
+        return {k.value: found.get(k.value, 0) for k in keys}
+
+    total = rows("SELECT COUNT(*) AS n, COALESCE(SUM(taint), 0) AS t FROM events")[0]
+    pending = rows("SELECT COUNT(*) AS n FROM approvals WHERE status='PENDING' AND expires_at > ?",
+                   (time.time(),))[0]["n"]
+    lat = [r["latency_ms"] for r in rows("SELECT latency_ms FROM events WHERE latency_ms IS NOT NULL")]
+    avg = round(sum(lat) / len(lat), 3) if lat else None
+    p95 = _p95(lat)
+    return {
+        "total_events": total["n"],
+        "by_decision": counts("decision", Decision),
+        "by_risk_level": counts("risk_level", RiskLevel),
+        "by_intent_result": counts("intent_result", IntentResult),
+        "tainted": total["t"],
+        "pending_approvals": pending,
+        "latency_ms": {"avg": avg, "p95": p95, "samples": len(lat)},
+        "reason": (f"{total['n']} events, {total['t']} tainted, {pending} pending approvals; "
+                   + (f"decision latency avg {avg:.1f} ms, p95 {p95:.1f} ms over {len(lat)} guard decisions"
+                      if lat else "no latency samples yet")),
+    }
 
 
 # ---------- M3 surfaces ----------

@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY, ts REAL, task_id TEXT, agent_id TEXT, user_id TEXT,
     tool TEXT, params TEXT, inputs TEXT, provenance_ref TEXT,
     risk_score REAL, risk_level TEXT, intent_result TEXT,
-    decision TEXT, reason TEXT, taint INTEGER
+    decision TEXT, reason TEXT, taint INTEGER, latency_ms REAL
 );
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id);
 CREATE TABLE IF NOT EXISTS checkpoints (
@@ -63,7 +63,7 @@ def get_conn():
 # Columns added after a table was first created: (table, column, type).
 # CREATE TABLE IF NOT EXISTS adds whole new tables (e.g. provenance_*) to an existing
 # database file, but won't add new columns to an existing table: list those here.
-MIGRATIONS = [("approvals", "expires_at", "REAL")]
+MIGRATIONS = [("approvals", "expires_at", "REAL"), ("events", "latency_ms", "REAL")]
 
 
 def init_db() -> str:
