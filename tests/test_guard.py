@@ -259,14 +259,16 @@ def test_events_latency_column_migrated(tmp_path, monkeypatch):
 
 
 # ---------- early exits report intent/risk as not evaluated ----------
-@pytest.mark.parametrize("tool,params,why", [
+@pytest.mark.parametrize("tool,params,prefix", [
     ("http_get", {"url": "https://example.com"}, "Policy: contained agent cannot make outbound calls"),
-    ("send_email", {"to": "team@company.com"}, "Agent agent-1 has active containment"),
+    ("send_email", {"to": "team@company.com"}, ""),     # M3's wording; only its meaning is checked
 ])
-def test_contained_block_marks_intent_and_risk_not_evaluated(client, start_task, tool, params, why):
+def test_contained_block_marks_intent_and_risk_not_evaluated(client, start_task, tool, params, prefix):
     _contain_agent_1()
     body, _ = _post(client, start_task(), tool=tool, params=params)
-    assert body["decision"] == "BLOCK" and body["reason"].startswith(why), body["reason"]
+    reason = body["reason"]
+    assert body["decision"] == "BLOCK" and reason.startswith(prefix), reason
+    assert "containment" in reason.lower() or "quarantine" in reason.lower(), reason
     assert body["intent_result"] is None
     assert body["risk"]["reason"] == "not evaluated: agent contained"
     row = client.get("/audit", headers=headers(), params={"limit": 1}).json()[0]

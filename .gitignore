@@ -4,3 +4,6 @@ __pycache__/
 actionguard/data/actionguard.db
 .pytest_cache/
 actionguard/data/actionguard.db-*
+.coverage
+.coverage.*
+htmlcov/

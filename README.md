@@ -4,6 +4,10 @@
 
 Implementation codename: ActionGuard
 
+[![tests](https://github.com/rvdharani-612/CYB02/actions/workflows/tests.yml/badge.svg)](https://github.com/rvdharani-612/CYB02/actions/workflows/tests.yml)
+![coverage 95%](https://img.shields.io/badge/coverage-95%25-brightgreen)
+![python 3.12 | 3.13](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue)
+
 ---
 
 ## 1. Problem
@@ -115,7 +119,7 @@ Every requirement maps to code you can open. All paths are under `actionguard/ba
 - **M3 (real implementation):** canaries and containment. M3 adds semantic canaries (fingerprinted decoy keys,
   files and URLs, detected anywhere in nested parameters), path quarantine (`quarantine_path` /
   `release_quarantined_path`), privilege downgrade to READ_ONLY with restore, severity-based containment, and a
-  history of canary detections, alerts and containment actions. See [MEMBER3_INTEGRATION.md](MEMBER3_INTEGRATION.md).
+  history of canary detections, alerts and containment actions. See [API_CONTRACT.md, "M3: canaries and containment"](API_CONTRACT.md#m3-canaries-and-containment-feature-api).
   No canaries are planted when the server starts, so the default demo doesn't trigger one.
 - **M2 (real implementation):** the risk engine (six weighted factors), attack-chain detection (three rules) and
   selective recovery (prunes tainted events after the last good checkpoint).
@@ -262,10 +266,17 @@ Deployment choices, all in `cloudbuild.yaml`:
 ## 8. Testing
 
 ```bash
-.venv/bin/python -m pytest tests          # 231 passed in about 4.5 s; no server needed, each test uses its own temp DB
-.venv/bin/python -m pytest actionguard/tests  # M3's canary and containment tests (run separately: own conftest)
-.venv/bin/python tests/member3_demo.py        # M3's offline canary and containment walkthrough
+.venv/bin/pip install -r requirements-dev.txt     # pytest, pytest-cov, httpx (plus requirements.txt)
+.venv/bin/python -m pytest tests --cov=actionguard/backend --cov-fail-under=85
+.venv/bin/python tests/member3_demo.py            # M3's offline canary and containment walkthrough
 ```
+
+- **One command:** 247 tests pass in about 5 s with **95% coverage** of `actionguard/backend`. No server is needed,
+  and each test uses its own temp DB.
+- **CI:** GitHub Actions (`.github/workflows/tests.yml`) runs the same command on Python 3.12 and 3.13 for every
+  push and pull request, and fails below 85% coverage.
+- **Coverage badge:** the coverage figure at the top is from the latest local run. It is not updated
+  automatically; the CI threshold is what enforces coverage.
 
 | File | Tests | Covers |
 |---|---|---|
@@ -277,6 +288,8 @@ Deployment choices, all in `cloudbuild.yaml`:
 | `test_approvals.py` | 17 | ESCALATE flow: approve runs the tool, deny blocks, 5-minute expiry, decide-once, no self-approval, a policy BLOCK can't be approved |
 | `test_intent.py` | 15 | HMAC anchoring, tamper detection, MATCH / DRIFT / VIOLATION, path traversal, absolute paths, null bytes, backslashes |
 | `test_policy_floor.py` | 14 | Every policy-floor rule, including that a permissive risk score can't loosen it |
+| `test_m3_canary.py`, `test_m3_containment.py` | 9 | M3's own tests: planting and nested detection of canaries, redaction, CRITICAL containment on a hit; severity adapter, injection filter, path quarantine, READ_ONLY privileges and restore |
+| `test_frontend.py` | 7 | Dashboard XSS: a Node check (`frontend_xss_check.js`) feeds attacker payloads to every render function and fails if any becomes HTML; no `innerHTML` or inline handlers; ARIA tabs, live regions, skip link, focus styles, reduced motion; 4.5:1 contrast computed from the CSS |
 | `test_google.py` | 27 | Gemini and Cloud Logging, both mocked: no key means rules only; Gemini adds but never clears a detection; error, timeout and bad-JSON fallbacks; taint from a Gemini detection blocks egress; Cloud Logging payload and severities; a logging failure never fails a request |
 
 ## 9. Security design
@@ -295,6 +308,9 @@ Deployment choices, all in `cloudbuild.yaml`:
   can make decisions stricter but never looser.
 - **Tamper-evident intent.** Scope is HMAC-signed and checked with a constant-time comparison. A modified anchor
   makes every call a VIOLATION.
+- **XSS-safe dashboard.** Tool parameters, reasons, paths and email addresses are attacker-controlled. The
+  dashboard inserts them only as text (`textContent` / `createElement`, never `innerHTML`), and
+  `tests/frontend_xss_check.js` feeds attacker payloads to every render function to prove it.
 - **Everything is logged.** Blocked calls, RBAC denials and fail-closed decisions are all written to the audit log
   with their reason. There is no silent path.
 - **Known limitation.** RBAC uses the `X-Role` / `X-User-Id` headers as sent; this is demo RBAC, not
@@ -307,5 +323,5 @@ Deployment choices, all in `cloudbuild.yaml`:
 |---|---|---|
 | **M1** | Core backend and integration | `main.py` (API, RBAC), `interception.py` (pipeline, policy floor, taint, fail-closed), `intent.py`, `audit.py` (log and provenance), `db.py`, `models.py`, `mocks.py`, the test suite, `API_CONTRACT.md` |
 | **M2** | Risk and recovery | `risk.py` (risk scoring), `chains.py` (multi-step attack chains), `recovery.py` (checkpoints and rollback) |
-| **M3** | Deception and containment | `canary.py` (semantic canaries), `containment.py` (adaptive containment), `actionguard/tests/`, `tests/member3_demo.py`, `MEMBER3_INTEGRATION.md` |
+| **M3** | Deception and containment | `canary.py` (semantic canaries), `containment.py` (adaptive containment), `tests/test_m3_*.py`, `tests/member3_demo.py`, the M3 section of `API_CONTRACT.md` |
 | **M4** | Frontend | `actionguard/frontend/` (dashboard at `/ui`), `actionguard/README.md` |

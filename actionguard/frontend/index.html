@@ -7,76 +7,89 @@
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
+    <a class="skip-link" href="#content">Skip to main content</a>
+
     <header>
-        <h1>🛡️ ActionGuard</h1>
-        <p>AI Agent Security & Governance</p>
+        <h1><span aria-hidden="true">🛡️</span> ActionGuard</h1>
+        <p>AI Agent Security &amp; Governance</p>
     </header>
 
-    <nav id="tabs">
-        <button class="tab-btn active" onclick="switchTab('provenance', event)">Provenance</button>
-        <button class="tab-btn" onclick="switchTab('audit', event)">Audit Log</button>
-        <button class="tab-btn" onclick="switchTab('approvals', event)">Approvals</button>
-        <button class="tab-btn" onclick="switchTab('canaries', event)">Canaries</button>
-        <button class="tab-btn" onclick="switchTab('containment', event)">Containment</button>
-        <button class="tab-btn" onclick="switchTab('recovery', event)">Recovery</button>
+    <!-- Screen readers hear new BLOCK / CONTAIN decisions here; status messages (approvals) go to the polite region. -->
+    <div id="decision-announcer" class="visually-hidden" aria-live="assertive" aria-atomic="true"></div>
+    <div id="status-message" class="status-message" role="status" aria-live="polite"></div>
+
+    <nav aria-label="Dashboard sections">
+        <div id="tabs" role="tablist" aria-label="Dashboard sections">
+            <button type="button" class="tab-btn active" role="tab" id="tabbtn-provenance" aria-controls="tab-provenance" aria-selected="true" data-tab="provenance">Provenance</button>
+            <button type="button" class="tab-btn" role="tab" id="tabbtn-audit" aria-controls="tab-audit" aria-selected="false" tabindex="-1" data-tab="audit">Audit Log</button>
+            <button type="button" class="tab-btn" role="tab" id="tabbtn-approvals" aria-controls="tab-approvals" aria-selected="false" tabindex="-1" data-tab="approvals">Approvals</button>
+            <button type="button" class="tab-btn" role="tab" id="tabbtn-canaries" aria-controls="tab-canaries" aria-selected="false" tabindex="-1" data-tab="canaries">Canaries</button>
+            <button type="button" class="tab-btn" role="tab" id="tabbtn-containment" aria-controls="tab-containment" aria-selected="false" tabindex="-1" data-tab="containment">Containment</button>
+            <button type="button" class="tab-btn" role="tab" id="tabbtn-recovery" aria-controls="tab-recovery" aria-selected="false" tabindex="-1" data-tab="recovery">Recovery</button>
+        </div>
     </nav>
 
-    <main id="content">
+    <main id="content" tabindex="-1">
         <!-- Provenance Tab -->
-        <section id="tab-provenance" class="tab-panel active">
-            <div class="sub-tabs">
-                <button class="sub-tab-btn active" onclick="switchProvTab('separate', event)">Separate Instructions Tracking</button>
-                <button class="sub-tab-btn" onclick="switchProvTab('correlate', event)">Correlate Independent Instructions</button>
+        <section id="tab-provenance" class="tab-panel active" role="tabpanel" aria-labelledby="tabbtn-provenance" tabindex="0">
+            <div class="sub-tabs" role="tablist" aria-label="Provenance views">
+                <button type="button" class="sub-tab-btn active" role="tab" id="subtab-separate" aria-controls="prov-separate" aria-selected="true" data-subtab="separate">Separate Instructions Tracking</button>
+                <button type="button" class="sub-tab-btn" role="tab" id="subtab-correlate" aria-controls="prov-correlate" aria-selected="false" tabindex="-1" data-subtab="correlate">Correlate Independent Instructions</button>
             </div>
-            <div id="prov-separate" class="sub-panel active">
+            <div id="prov-separate" class="sub-panel active" role="tabpanel" aria-labelledby="subtab-separate" tabindex="0">
                 <h2>Task Attack Path</h2>
                 <div id="graph-container" class="graph-box">Loading graph...</div>
             </div>
-            <div id="prov-correlate" class="sub-panel">
+            <div id="prov-correlate" class="sub-panel" role="tabpanel" aria-labelledby="subtab-correlate" tabindex="0" hidden>
                 <h2>Day View Correlation</h2>
                 <div id="day-graph-container" class="graph-box">Loading day graph...</div>
             </div>
         </section>
 
         <!-- Audit Tab -->
-        <section id="tab-audit" class="tab-panel">
-            <h2>Audit Trail</h2>
-            <table>
+        <section id="tab-audit" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-audit" tabindex="0" hidden>
+            <h2 id="audit-heading">Audit Trail</h2>
+            <p class="sample-note" id="audit-sample" hidden>Sample data: the backend returned no audit events yet.</p>
+            <table aria-labelledby="audit-heading">
                 <thead>
-                    <tr><th>Time</th><th>Tool</th><th>Decision</th><th>Risk</th><th>Intent</th><th>Reason</th></tr>
+                    <tr><th scope="col">Time</th><th scope="col">Tool</th><th scope="col">Decision</th><th scope="col">Risk</th><th scope="col">Intent</th><th scope="col">Reason</th></tr>
                 </thead>
                 <tbody id="audit-body"></tbody>
             </table>
         </section>
 
         <!-- Approvals Tab -->
-        <section id="tab-approvals" class="tab-panel">
+        <section id="tab-approvals" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-approvals" tabindex="0" hidden>
             <h2>Pending Approvals</h2>
+            <p class="sample-note" id="approvals-sample" hidden>Sample data: there are no pending approvals right now.</p>
             <div id="approvals-list" class="card-grid"></div>
         </section>
 
         <!-- Canaries Tab -->
-        <section id="tab-canaries" class="tab-panel">
-            <h2>Semantic Canary Tokens</h2>
+        <section id="tab-canaries" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-canaries" tabindex="0" hidden>
+            <h2 id="canaries-heading">Semantic Canary Tokens</h2>
+            <p class="sample-note" id="canaries-sample" hidden>Sample data: no canaries are planted yet.</p>
             <div id="canary-alerts"></div>
-            <table>
-                <thead><tr><th>Location</th><th>Type</th><th>Status</th></tr></thead>
+            <table aria-labelledby="canaries-heading">
+                <thead><tr><th scope="col">Location</th><th scope="col">Type</th><th scope="col">Status</th></tr></thead>
                 <tbody id="canary-body"></tbody>
             </table>
         </section>
 
         <!-- Containment Tab -->
-        <section id="tab-containment" class="tab-panel">
-            <h2>Active Containment</h2>
-            <table>
-                <thead><tr><th>Action</th><th>Target</th><th>Before</th><th>After</th></tr></thead>
+        <section id="tab-containment" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-containment" tabindex="0" hidden>
+            <h2 id="containment-heading">Active Containment</h2>
+            <p class="sample-note" id="containment-sample" hidden>Sample data: no agent is contained right now.</p>
+            <table aria-labelledby="containment-heading">
+                <thead><tr><th scope="col">Action</th><th scope="col">Target</th><th scope="col">Before</th><th scope="col">After</th></tr></thead>
                 <tbody id="containment-body"></tbody>
             </table>
         </section>
 
         <!-- Recovery Tab -->
-        <section id="tab-recovery" class="tab-panel">
+        <section id="tab-recovery" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-recovery" tabindex="0" hidden>
             <h2>Recovery Events</h2>
+            <p class="sample-note" id="recovery-sample" hidden>Sample data: no checkpoints for this task yet.</p>
             <ul id="recovery-list"></ul>
         </section>
     </main>

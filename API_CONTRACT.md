@@ -18,7 +18,9 @@ python3 tests/demo_cli.py http://localhost:8000     # other base URL; --no-color
 curl -X POST localhost:8002/demo/run                # raw JSON
 ```
 
-**Tests:** `.venv/bin/python -m pytest tests` (no server needed; every test uses its own temp database).
+**Tests:** `.venv/bin/pip install -r requirements-dev.txt`, then
+`.venv/bin/python -m pytest tests --cov=actionguard/backend --cov-fail-under=85`. No server is needed, and every test
+uses its own temp database. CI runs the same command on Python 3.12 and 3.13 (`.github/workflows/tests.yml`).
 
 **Frontend client:** M4, use `tests/m4_api_examples.js` (fetch-based, one function per endpoint, usage examples at
 the top). Paste it into `app.js`; with the page served from `/ui`, call `ActionGuard.setBaseUrl(location.origin)`.
@@ -154,7 +156,7 @@ Decision rules, in order:
 
 M2's risk score can only make a decision stricter, never looser than the policy floor.
 
-## Function signatures teammates must keep (stubs already in place)
+## Function signatures teammates must keep
 - **M2 `risk.py`**: `score(event: ActionEvent, context: dict) -> RiskScore`; context = `{intent_result, intent_reason, history}`
 - **M2 `chains.py`**: `detect_chain(task_id, event, history) -> (bool, reason)`
 - **M3 `canary.py`**: `check(event) -> (hit, canary_id, reason)`, `list_canaries() -> list`
@@ -162,6 +164,48 @@ M2's risk score can only make a decision stricter, never looser than the policy 
 - **M2 `recovery.py`**: `save_checkpoint(task_id, state)`, `list_checkpoints(task_id)`, `recover(task_id) -> (state, reason)`
 
 Every function returns a reason string (Rule 7).
+
+## M3: canaries and containment (feature API)
+Formerly `MEMBER3_INTEGRATION.md`. Owner: M3. The guard uses only the signatures above. Everything here is extra
+API for tool adapters and the dashboard.
+
+**Canaries (`canary.py`)**
+- `plant_canary(type, location) -> dict` creates a fake `api_key`, `decoy_file` or `decoy_url`. Only its SHA-256
+  fingerprint goes in the shared `canaries` table; the value is kept in `canary_details` and is never listed.
+- `check(event)` keeps the 200 ms guard contract. It recursively inspects `event.params`, records a redacted
+  detection and alert, and returns the canary id. The guard then returns CONTAIN and calls `containment.contain()`.
+- `check_canary(content, detection_source="content", agent_id=None, task_id=None, contain=True)` is the general
+  nested-content check (file reads, tool arguments, outbound calls, mock memory). It returns JSON-safe
+  `detected`, canary id / type / location, source, severity, explanation and timestamp.
+- Read helpers: `list_canaries()`, `detection_history()`, `list_alerts()`. Results never include a canary's value.
+
+**Containment (`containment.py`)**
+- `contain(event, reason)` restricts the agent to READ_ONLY. The agent keeps RUNNING; it is not killed.
+- `authorize_operation(agent_id, operation, target=None, task_id=None) -> (bool, reason)` denies writes, deletes
+  and sends for READ_ONLY agents and any access to a quarantined path, and allows safe reads. The guard calls it
+  for contained agents with the usual timeout and fail-closed checks, and also blocks all egress for them (see
+  "Teammate calls").
+- Path quarantine: `quarantine_path(task_id, path, reason)`, `is_quarantined(path, task_id)`,
+  `release_quarantined_path(path, task_id)`.
+- Privileges: `downgrade_privileges(agent_id, level)`, `restore_privileges(agent_id)`, `restricted_agents()`.
+- `assess_severity(risk_score)` reads `RiskScore.level` first, then falls back to numeric thresholds: LOW <30,
+  MEDIUM 30-59, HIGH 60-79, CRITICAL >=80. A canary hit is always CRITICAL.
+- `filter_injection(params)` returns `{original, sanitized, detected, rejected, explanation}`. It is rule-based
+  and meant for demonstration.
+- History: `active_state()`, `containment_history()`, `list_quarantined_paths()`.
+
+**Persistence.** Uses M1's `db.execute` / `db.rows` / `db.dumps`.
+- Shared tables: `canaries`, `containment_state`, `events`.
+- M3's own tables, created on first use: `canary_details`, `canary_detections`, `canary_alerts`,
+  `containment_paths`, `agent_privileges`, `containment_details`.
+
+**Dashboard fields (M4)**
+- **Canary rows:** `id, type, fingerprint, location, created_at, active`.
+- **Detection / alert rows:** canary id, agent / task id, timestamp, source, severity, redacted explanation.
+- **Containment rows:** id, type, target, task / agent id, reason, timestamp, `before_state` / `after_state`
+  (decoded JSON objects), reversible, active.
+- **Quarantine rows:** path, task, reason, active.
+- **Restricted-agent rows:** saved and current permission level, status `RUNNING`.
 
 ## RBAC (ROLE_TOOLS in interception.py; CAN_RUN / CAN_APPROVE / CAN_RECOVER / CAN_VIEW in main.py)
 | Role | Tools | Start tasks | Approve | Recover | View |

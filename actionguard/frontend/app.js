@@ -15,7 +15,7 @@ const MOCK = {
         { ts: new Date().toISOString(), tool: "send_email", decision: "BLOCK", risk_level: "HIGH", intent_result: "VIOLATION", reason: "Canary token detected in outbound payload" }
     ],
     approvals: [
-        { id: 1, tool: "http_post", risk_score: "MEDIUM", reason: "External data egress requires approval" }
+        { id: "apr_sample", tool: "http_post", risk_score: "MEDIUM", reason: "External data egress requires approval" }
     ],
     canaries: [
         { location: "/config/.env", type: "fake_api_key", tripped: true },
@@ -29,135 +29,265 @@ const MOCK = {
     ]
 };
 
-// TAB SWITCHING LOGIC
-function switchTab(tabId, event) {
-    document.querySelectorAll('.tab-panel').forEach(el => el.classList.remove('active'));
-    document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
-    document.getElementById(`tab-${tabId}`).classList.add('active');
-    if(event) event.target.classList.add('active');
+// ---------------------------------------------------------------------------------------------
+// SAFE DOM BUILDING
+// Everything the server returns (tool params, reasons, paths, emails) can be attacker-controlled,
+// so it is only ever inserted as text: el() sets textContent / text nodes, never innerHTML.
+// ---------------------------------------------------------------------------------------------
+function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+        if (value === undefined || value === null || value === false) continue;
+        if (key === 'class') node.className = value;
+        else if (key === 'text') node.textContent = String(value);
+        else if (key.startsWith('on') && typeof value === 'function') node.addEventListener(key.slice(2), value);
+        else node.setAttribute(key, value === true ? '' : String(value));
+    }
+    for (const child of children.flat()) {
+        if (child === undefined || child === null || child === false) continue;
+        node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
 }
 
-function switchProvTab(tabId, event) {
-    document.querySelectorAll('.sub-panel').forEach(el => el.classList.remove('active'));
-    document.querySelectorAll('.sub-tab-btn').forEach(el => el.classList.remove('active'));
-    document.getElementById(`prov-${tabId}`).classList.add('active');
-    if(event) event.target.classList.add('active');
+/** Any value as display text: objects (e.g. containment states) as JSON, null/undefined as a dash. */
+function text(value) {
+    if (value === undefined || value === null || value === '') return '-';
+    return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
+function replaceChildren(container, ...nodes) {
+    container.replaceChildren(...nodes.flat());
+}
+
+// Decisions carry an icon AND a text label, never colour alone. Icons are decorative (aria-hidden).
+const DECISION_ICON = { ALLOW: '✓', BLOCK: '⛔', ESCALATE: '⚠', CONTAIN: '🔒', RECOVER: '↺' };
+
+function decisionBadge(decision) {
+    const d = String(decision || 'UNKNOWN').toUpperCase();
+    const cls = Object.prototype.hasOwnProperty.call(DECISION_ICON, d) ? d.toLowerCase() : '';
+    return el('span', { class: `badge ${cls}` },
+        el('span', { 'aria-hidden': 'true', text: DECISION_ICON[d] || '•' }),
+        el('span', { text: d }));
+}
+
+/** intent_result is null when the guard stopped the call before the intent check. */
+function intentCell(intent) {
+    return intent ? el('td', { text: intent }) : el('td', { class: 'not-evaluated', text: 'Not evaluated' });
+}
+
+function setSampleNote(id, isSample) {
+    const note = document.getElementById(id);
+    if (note) note.hidden = !isSample;
+}
+
+// ---------------------------------------------------------------------------------------------
+// LIVE REGIONS
+// ---------------------------------------------------------------------------------------------
+const seenEventIds = new Set();
+let auditSeeded = false;
+
+/** Announce BLOCK / CONTAIN events that appeared since the last refresh (not the initial backlog). */
+function announceNewDecisions(events) {
+    const fresh = events.filter(e => e.id && !seenEventIds.has(e.id));
+    fresh.forEach(e => seenEventIds.add(e.id));
+    if (!auditSeeded) { auditSeeded = true; return; }
+    const serious = fresh.filter(e => e.decision === 'BLOCK' || e.decision === 'CONTAIN');
+    if (serious.length === 0) return;
+    const first = serious[0];
+    const more = serious.length > 1 ? ` and ${serious.length - 1} more` : '';
+    document.getElementById('decision-announcer').textContent =
+        `${first.decision}: ${text(first.tool)} was stopped. ${text(first.reason)}${more}`;
+}
+
+function showStatus(message, isError = false) {
+    const box = document.getElementById('status-message');
+    box.classList.toggle('error', isError);
+    box.textContent = message;
+}
+
+// ---------------------------------------------------------------------------------------------
+// TABS (WAI-ARIA tabs pattern: roving tabindex, arrow keys, Home / End)
+// ---------------------------------------------------------------------------------------------
+function activateTab(tab, { focus = false } = {}) {
+    const list = tab.closest('[role="tablist"]');
+    for (const t of list.querySelectorAll('[role="tab"]')) {
+        const selected = t === tab;
+        t.setAttribute('aria-selected', String(selected));
+        t.tabIndex = selected ? 0 : -1;
+        t.classList.toggle('active', selected);
+        const panel = document.getElementById(t.getAttribute('aria-controls'));
+        panel.hidden = !selected;
+        panel.classList.toggle('active', selected);
+    }
+    if (focus) tab.focus();
+}
+
+function setupTablist(list) {
+    const tabs = () => Array.from(list.querySelectorAll('[role="tab"]'));
+    list.addEventListener('click', (event) => {
+        const tab = event.target.closest('[role="tab"]');
+        if (tab) activateTab(tab);
+    });
+    list.addEventListener('keydown', (event) => {
+        const all = tabs();
+        const i = all.indexOf(document.activeElement);
+        if (i < 0) return;
+        const next = { ArrowRight: (i + 1) % all.length, ArrowLeft: (i - 1 + all.length) % all.length,
+                       Home: 0, End: all.length - 1 }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        activateTab(all[next], { focus: true });
+    });
+}
+
+// Kept for compatibility with M4's original API: switchTab('audit') / switchProvTab('correlate').
+function switchTab(tabId) { activateTab(document.getElementById(`tabbtn-${tabId}`)); }
+function switchProvTab(tabId) { activateTab(document.getElementById(`subtab-${tabId}`)); }
+
+// ---------------------------------------------------------------------------------------------
 // RENDER FUNCTIONS
-function renderAudit(data) {
+// ---------------------------------------------------------------------------------------------
+function emptyRow(colspan, message) {
+    return el('tr', {}, el('td', { colspan, text: message }));
+}
+
+function renderAudit(data, isSample = false) {
     const tbody = document.getElementById('audit-body');
-    if(!data || data.length === 0) { tbody.innerHTML = '<tr><td colspan="6">No audit logs found.</td></tr>'; return; }
-    tbody.innerHTML = data.map(item => `
-        <tr>
-            <td>${item.ts || item.timestamp}</td>
-            <td>${item.tool}</td>
-            <td><span class="badge ${(item.decision||'').toLowerCase()}">${item.decision}</span></td>
-            <td>${item.risk_level || 'LOW'}</td>
-            <td>${item.intent_result || 'MATCH'}</td>
-            <td>${item.reason}</td>
-        </tr>
-    `).join('');
+    setSampleNote('audit-sample', isSample);
+    if (!data || data.length === 0) { replaceChildren(tbody, emptyRow(6, 'No audit logs found.')); return; }
+    if (!isSample) announceNewDecisions(data);
+    replaceChildren(tbody, data.map(item => el('tr', {},
+        el('td', { text: text(item.ts || item.timestamp) }),
+        el('td', { text: text(item.tool) }),
+        el('td', {}, decisionBadge(item.decision)),
+        el('td', { text: text(item.risk_level) }),
+        intentCell(item.intent_result),
+        el('td', { text: text(item.reason) }),
+    )));
 }
 
-function renderApprovals(data) {
+function renderApprovals(data, isSample = false) {
     const container = document.getElementById('approvals-list');
-    if (!data || data.length === 0) { container.innerHTML = '<p>No pending approvals.</p>'; return; }
-    container.innerHTML = data.map(item => `
-        <div class="card">
-            <h3>⚠️ ${item.tool}</h3>
-            <p><strong>Risk:</strong> ${item.risk_score || item.risk?.level}<br>${item.reason}</p>
-            <div class="btn-group">
-                <button class="btn btn-approve" onclick="handleApproval(${item.id}, true)">Approve</button>
-                <button class="btn btn-deny" onclick="handleApproval(${item.id}, false)">Deny</button>
-            </div>
-        </div>
-    `).join('');
+    setSampleNote('approvals-sample', isSample);
+    if (!data || data.length === 0) { replaceChildren(container, el('p', { text: 'No pending approvals.' })); return; }
+    replaceChildren(container, data.map(item => {
+        const tool = text(item.tool);
+        const risk = text(item.risk_level || item.risk_score || item.risk?.level);
+        return el('div', { class: 'card' },
+            el('h3', {}, el('span', { 'aria-hidden': 'true', text: '⚠️ ' }), tool),
+            el('p', {}, el('strong', { text: 'Risk:' }), ` ${risk}`, el('br'), text(item.reason)),
+            el('div', { class: 'btn-group' },
+                el('button', { type: 'button', class: 'btn btn-approve', text: 'Approve',
+                               'aria-label': `Approve ${tool} request ${text(item.id)}`,
+                               onclick: () => handleApproval(item.id, true, isSample) }),
+                el('button', { type: 'button', class: 'btn btn-deny', text: 'Deny',
+                               'aria-label': `Deny ${tool} request ${text(item.id)}`,
+                               onclick: () => handleApproval(item.id, false, isSample) })));
+    }));
 }
 
-function renderCanaries(data) {
+function renderCanaries(data, isSample = false) {
     const alertDiv = document.getElementById('canary-alerts');
     const tbody = document.getElementById('canary-body');
-    
+    setSampleNote('canaries-sample', isSample);
+
     // Handle API shape {canaries: [], alerts: []} vs Array
-    const canaries = data.canaries || data;
+    const canaries = Array.isArray(data) ? data : (data.canaries || []);
     const alerts = data.alerts || [];
-    
-    alertDiv.innerHTML = alerts.length > 0 
-        ? `<div class="alert">🚨 CRITICAL: Canary token tripped! Possible exfiltration.</div>` 
-        : '';
 
-    tbody.innerHTML = canaries.map(item => `
-        <tr>
-            <td>${item.location}</td>
-            <td>${item.type}</td>
-            <td style="color: ${item.tripped ? 'var(--danger)' : 'var(--success)'}">
-                ${item.tripped ? 'TRIPPED' : 'Secure'}
-            </td>
-        </tr>
-    `).join('');
+    replaceChildren(alertDiv, alerts.length > 0
+        ? el('div', { class: 'alert', role: 'alert' },
+              el('span', { 'aria-hidden': 'true', text: '🚨 ' }), 'CRITICAL: Canary token tripped! Possible exfiltration.')
+        : []);
+
+    if (canaries.length === 0) { replaceChildren(tbody, emptyRow(3, 'No canaries planted.')); return; }
+    replaceChildren(tbody, canaries.map(item => el('tr', {},
+        el('td', { text: text(item.location) }),
+        el('td', { text: text(item.type) }),
+        el('td', { class: item.tripped ? 'status-bad' : 'status-ok' },
+            el('span', { 'aria-hidden': 'true', text: item.tripped ? '⛔ ' : '✓ ' }),
+            item.tripped ? 'TRIPPED' : 'Secure'),
+    )));
 }
 
-function renderContainment(data) {
+function renderContainment(data, isSample = false) {
     const tbody = document.getElementById('containment-body');
-    if(!data || data.length === 0) { tbody.innerHTML = '<tr><td colspan="4">No active containment.</td></tr>'; return; }
-    tbody.innerHTML = data.map(item => `
-        <tr>
-            <td>${item.type}</td>
-            <td>${item.target}</td>
-            <td>${item.before_state}</td>
-            <td style="color: var(--warning)">${item.after_state}</td>
-        </tr>
-    `).join('');
+    setSampleNote('containment-sample', isSample);
+    if (!data || data.length === 0) { replaceChildren(tbody, emptyRow(4, 'No active containment.')); return; }
+    replaceChildren(tbody, data.map(item => el('tr', {},
+        el('td', { text: text(item.type) }),
+        el('td', { text: text(item.target) }),
+        el('td', { text: text(item.before_state) }),
+        el('td', { class: 'after-state', text: text(item.after_state) }),
+    )));
 }
 
-function renderRecovery(data) {
+function renderRecovery(data, isSample = false) {
     const list = document.getElementById('recovery-list');
-    if(!data || data.length === 0) { list.innerHTML = '<li>No recovery events.</li>'; return; }
-    list.innerHTML = data.map(item => `
-        <li style="margin-bottom: 10px; background: var(--surface); padding: 15px; border-radius: 6px;">
-            <strong>${item.ts}</strong> - Task <em>${item.task_id || item.task}</em> rewound to checkpoint <em>${item.checkpoint_id || item.id}</em>.<br>
-            <span style="color: var(--text-muted); font-size: 0.9rem;">Pruned ${item.pruned_events || 0} tainted events from chain of thought.</span>
-        </li>
-    `).join('');
+    setSampleNote('recovery-sample', isSample);
+    if (!data || data.length === 0) { replaceChildren(list, el('li', { class: 'recovery-item', text: 'No recovery events.' })); return; }
+    replaceChildren(list, data.map(item => el('li', { class: 'recovery-item' },
+        el('strong', { text: text(item.ts) }), ' - Task ', el('em', { text: text(item.task_id || item.task) }),
+        ' rewound to checkpoint ', el('em', { text: text(item.checkpoint_id || item.id) }), '.', el('br'),
+        el('span', { class: 'muted', text: `Pruned ${Number(item.pruned_events) || 0} tainted events from chain of thought.` }),
+    )));
 }
 
-// API FETCHING (With Fallback to Mock)
+// ---------------------------------------------------------------------------------------------
+// API FETCHING (With Fallback to Mock; sample data is labelled as such on screen)
+// ---------------------------------------------------------------------------------------------
 async function fetchData(endpoint, mockData, renderFn) {
     try {
         const res = await fetch(`${API_BASE}${endpoint}`, { headers: HEADERS });
         if (!res.ok) throw new Error("Backend error");
         const data = await res.json();
-        
-        // If data is empty array or empty object, use mock data so UI doesn't look broken
+
+        // If data is empty array, use mock data so UI doesn't look broken
         if (Array.isArray(data) && data.length === 0) {
-            renderFn(mockData);
+            renderFn(mockData, true);
         } else {
-            renderFn(data);
+            renderFn(data, false);
         }
     } catch (err) {
         console.warn(`Using mock data for ${endpoint} (Backend not ready or blocked)`);
-        renderFn(mockData);
+        renderFn(mockData, true);
     }
 }
 
-// INTERACTION HANDLERS
-async function handleApproval(id, approve) {
+async function errorDetail(res) {
     try {
-        const res = await fetch(`${API_BASE}/approvals/${id}`, { 
-            method: 'POST', 
+        const body = await res.json();
+        if (typeof body.detail === 'string') return body.detail;
+        if (Array.isArray(body.detail)) return body.detail.map(d => d.msg).join('; ');
+    } catch (_) { /* not JSON */ }
+    return `${res.status} ${res.statusText}`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// INTERACTION HANDLERS
+// ---------------------------------------------------------------------------------------------
+async function handleApproval(id, approve, isSample = false) {
+    const verb = approve ? 'approved' : 'denied';
+    if (isSample) { showStatus(`Sample approval ${text(id)} ${verb} (no request sent).`); return; }
+    try {
+        const res = await fetch(`${API_BASE}/approvals/${encodeURIComponent(id)}`, {
+            method: 'POST',
             headers: HEADERS,
-            body: JSON.stringify({ approve: approve, reason: "Reviewed via UI" }) 
+            body: JSON.stringify({ approve: approve, reason: "Reviewed via UI" })
         });
-        if(!res.ok) throw new Error("Failed");
-        alert(`Approval ${id} ${approve ? 'granted' : 'denied'}.`);
+        if (!res.ok) throw new Error(await errorDetail(res));
+        const body = await res.json();
+        showStatus(`Approval ${text(id)} ${verb}. ${text(body.reason)}`);
         loadAllData(); // Refresh
     } catch (err) {
-        alert(`Mock: Approval ${id} ${approve ? 'granted' : 'denied'}.`);
+        showStatus(`Approval ${text(id)} failed: ${err.message}`, true);
     }
 }
 
+// ---------------------------------------------------------------------------------------------
 // INITIALIZE
+// ---------------------------------------------------------------------------------------------
 function loadAllData() {
     fetchData('/audit', MOCK.audit, renderAudit);
     fetchData('/approvals', MOCK.approvals, renderApprovals);
@@ -167,7 +297,14 @@ function loadAllData() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+    document.querySelectorAll('[role="tablist"]').forEach(setupTablist);
     loadAllData();
     // Set up auto-refresh every 5 seconds
     setInterval(loadAllData, 5000);
 });
+
+// Lets Node tests require() the render helpers; a no-op in the browser.
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { el, text, decisionBadge, intentCell, renderAudit, renderApprovals, renderCanaries,
+                       renderContainment, renderRecovery, announceNewDecisions, activateTab, MOCK };
+}
