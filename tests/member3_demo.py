@@ -6,12 +6,12 @@ from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parents[1] / "actionguard" / "backend"
 import sys
+
 sys.path.insert(0, str(BACKEND))
 
-import db
 import canary
 import containment
-from models import ActionEvent
+import db
 
 
 def main():

@@ -188,7 +188,7 @@ def test_containment_roundtrip(event):
 
     from interception import check_authorize_operation_result
     for tool, target in [("read_file", "docs/a.txt"), ("send_email", None), ("http_get", "https://example.com")]:
-        ok(check_authorize_operation_result(timed(lambda: containment.authorize_operation(
+        ok(check_authorize_operation_result(timed(lambda tool=tool, target=target: containment.authorize_operation(
             "agent-contract", tool, target=target, task_id="task_contract"))))
 
     state = timed(containment.active_state)

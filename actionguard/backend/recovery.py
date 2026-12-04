@@ -1,7 +1,8 @@
 """M2 - Selective recovery (Feature 6).
 CONTRACT: save_checkpoint(task_id, state) -> (Checkpoint, str); list_checkpoints(task_id) -> list;
 recover(task_id) -> (state, reason)."""
-import hashlib, json
+import hashlib
+import json
 
 from db import execute, rows
 from models import Checkpoint
@@ -21,7 +22,7 @@ def save_checkpoint(task_id: str, state: dict) -> tuple[Checkpoint, str]:
 def _verify(state_json: str) -> bool:
     try:
         return isinstance(json.loads(state_json), dict)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
@@ -42,7 +43,7 @@ def recover(task_id: str) -> tuple[dict, str]:
     Pruning never edits a logged event (the audit ledger is a hash chain): each pruned event gets a NEW
     RECOVER event (tool "recover", inputs = [pruned event id]), so the ledger stays valid and the original
     BLOCK / CONTAIN decisions, and the threat counts built from them, are never lost."""
-    import audit                                   # M1's ledger writer (imported here: audit imports nothing of ours)
+    import audit  # M1's ledger writer (imported here: audit imports nothing of ours)
     from models import ActionEvent, Decision
 
     good = [c for c in list_checkpoints(task_id) if c["verified"] and _verify(c["agent_state_json"])]

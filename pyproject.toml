@@ -1,0 +1,79 @@
+[project]
+name = "actionguard"
+version = "1.0.0"
+description = "Runtime security firewall for autonomous AI agents"
+requires-python = ">=3.12"
+readme = "README.md"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["actionguard/backend", "tests", "scripts"]
+extend-exclude = ["reference", ".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "S", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests use assert, fixed fake secrets and temp paths by design.
+"tests/**" = ["S101", "S105", "S106", "S108", "S311"]
+"scripts/**" = ["S101", "S311"]
+# M3-owned modules: their long SQL and regex lines are left as the owner wrote them (format-only finding).
+"actionguard/backend/canary.py" = ["E501"]
+"tests/member3_demo.py" = ["E402"]   # M3's script puts the backend on sys.path before importing it
+"actionguard/backend/containment.py" = ["E501"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI dependency markers are evaluated once by design.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header", "fastapi.Query"]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "audit", "canary", "chains", "containment", "db", "intent", "interception", "main", "mocks", "models",
+    "recovery", "risk", "settings", "security", "google_services", "scenarios", "logconfig",
+]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "actionguard/backend"
+files = ["actionguard/backend", "scripts"]
+explicit_package_bases = true
+strict = true
+warn_unreachable = true
+pretty = false
+untyped_calls_exclude = ["google"]   # the Google SDKs ship without full annotations
+
+# Teammate-owned modules (M2: risk, chains, recovery; M3: canary, containment) are type-checked at the
+# standard level, not strict: their owners keep their own signatures and annotations (API_CONTRACT.md).
+[[tool.mypy.overrides]]
+module = ["risk", "chains", "recovery", "canary", "containment"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+disallow_any_generics = false
+warn_return_any = false
+
+# Two M3 idioms mypy can't follow, both safe at runtime: containment.assess_severity passes a possibly-None
+# score to float() inside `except TypeError`, and canary.list_canaries iterates `rows(...) or [None]` and
+# checks `d` before use. M3 owns these modules, so the codes are scoped here instead of edited there.
+[[tool.mypy.overrides]]
+module = ["canary", "containment"]
+disable_error_code = ["arg-type", "list-item"]
+
+[[tool.mypy.overrides]]
+module = ["google.*", "google.genai.*", "google.cloud.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "unit: pure functions and modules, no HTTP",
+    "api: FastAPI endpoints through the TestClient",
+    "e2e: whole flows (demos, Attack Lab scenarios, dashboard checks)",
+]
+
+[tool.coverage.run]
+source = ["actionguard/backend"]
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv", "reference"]

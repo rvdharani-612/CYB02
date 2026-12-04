@@ -30,6 +30,8 @@ class FakeElement extends FakeNode {
     const cls = new Set();
     this.classList = { add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c),
                        toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)) };
+    const attrs = this.attributes;   // CSSOM style (allowed by the CSP); mirrored into attributes for the checks
+    this.style = { set cssText(v) { attrs.style = String(v); }, get cssText() { return attrs.style || ""; } };
   }
   setAttribute(k, v) { this.attributes[k] = String(v); }
   getAttribute(k) { return this.attributes[k] ?? null; }
@@ -58,7 +60,7 @@ const XSS = [
   "javascript:alert(1)",
   "');alert(1);//",
 ];
-const HTML_TAGS = new Set(["div", "span", "p", "strong", "br", "button", "li", "ul", "ol", "dl", "dt", "dd", "pre", "h3", "h4",
+const HTML_TAGS = new Set(["div", "span", "p", "strong", "br", "button", "li", "ul", "ol", "dl", "dt", "dd", "pre", "h1", "h2", "h3", "h4",
   "table", "thead", "tbody", "tr", "th", "td", "article", "details", "summary", "label", "textarea", "option", "caption"]);
 const SVG_TAGS = new Set(["svg:svg", "svg:g", "svg:rect", "svg:text", "svg:path", "svg:line", "svg:title", "svg:defs", "svg:marker",
   "svg:circle", "svg:polyline", "svg:linearGradient", "svg:stop", "svg:pattern"]);
@@ -115,7 +117,10 @@ for (const x of XSS) {
     lanes: [{ task_id: x, label: x, agents: [x] }, { task_id: `${x}-2`, label: x, agents: [x] }],
     cross_links: [{ from_id: `${x}-call`, to_id: `${x}-esc`, relation: x, key: x, from_task: x, to_task: `${x}-2` }],
   };
-  check("buildGraphSvg", () => app.buildGraphSvg(graph, () => {}, `${x}-call`));
+  check("buildGraphSvg", () => [app.buildGraphSvg(graph, () => {}, `${x}-call`), app.buildGraphSvg(graph, () => {}, null, 2)]);
+  const labSteps = [{ event_id: x, tool: x, params: { to: x }, decision: "BLOCK", intent_result: x, reason: x }, { note: x }];
+  check("buildTimeline", () => app.buildTimeline(labSteps, () => {}));
+  check("buildLabBanner", () => app.buildLabBanner({ outcome: { kind: x, banner: x }, title: x, task_id: x, reason: x }).children);
   check("buildGraphList", () => app.buildGraphList(graph, () => {}));
   check("buildDaySvg", () => app.buildDaySvg(graph, () => {}, `${x}-call`));
   check("buildDayList", () => app.buildDayList(graph, () => {}));
@@ -220,6 +225,46 @@ assert.strictEqual(svgRoot.descendants.filter((e) => (e.getAttribute("class") ||
 assert.strictEqual(svgRoot.descendants.filter((e) => e.getAttribute("stroke-dasharray") === "4 3").length, 2, "dashed ring on each chain step");
 assert(svgRoot.descendants.some((e) => (e.getAttribute("class") || "").includes("animate-flow")), "flowing edges");
 assert(svgRoot.descendants.every((e) => !/#[0-9A-Fa-f]{6}/.test(e.getAttribute("style") || "") || /#FFFFFF/.test(e.getAttribute("style"))), "SVG paints come from palette tokens");
+// fitted, responsive viewBox: just the nodes plus a margin, centred; reveal draws the first N nodes in time order
+const box = app.fitBox(lay.nodes, lay.pos, lay.edges);
+const vb = svgRoot.getAttribute("viewBox").split(" ").map(Number);
+assert(vb[2] < lay.width && vb[2] > 0 && vb[3] > 0 && vb[3] <= 340, `fitted viewBox ${vb}`);
+assert.strictEqual(vb[2], Math.round(box.w));
+assert(lay.nodes.every((n) => lay.pos[n.id].x - 66 >= vb[0] && lay.pos[n.id].x + 66 <= vb[0] + vb[2]), "every label pill inside the viewBox");
+assert.strictEqual(svgRoot.getAttribute("preserveAspectRatio"), "xMidYMid meet");
+assert(/max-width:\d+px/.test(svgRoot.getAttribute("style")) && (svgRoot.getAttribute("class") || "").includes("mx-auto"), "centred");
+const partial = app.buildGraphSvg(g, () => {}, null, 2);
+const partialNodes = partial.descendants.filter((e) => e.tagName === "G" && e.getAttribute("role") === "button").map((e) => e.getAttribute("data-id"));
+assert.deepStrictEqual(partialNodes, ["t1", "d2"], "reveal shows the earliest nodes first");
+assert(partial.getAttribute("aria-label").startsWith("Provenance graph: 2 of 3 nodes, 1 edges"));
+assert.strictEqual(app.buildGraphSvg(g, () => {}, null, 2).getAttribute("viewBox"), svgRoot.getAttribute("viewBox"), "viewBox stays put while revealing");
+assert.deepStrictEqual(app.fitBox([], {}, []), { x: 0, y: 0, w: 820, h: 340 });
+
+// Attack Lab: one button per scenario, timeline rows per tool call, outcome banner tone + label
+assert.deepStrictEqual(app.LAB_SCENARIOS.map((sc) => sc.id), ["pdf_exfil", "web_injection", "canary_trip", "path_traversal", "plugin_hijack", "benign"]);
+let ran = null;
+const labButtons = app.buildScenarioButtons(app.LAB_SCENARIOS, (id) => { ran = id; });
+assert.strictEqual(labButtons.length, 6);
+assert(labButtons.every((b) => b.getAttribute("type") === "button" && b.getAttribute("aria-describedby")));
+labButtons[3].listeners.click[0]();
+assert.strictEqual(ran, "path_traversal");
+let shownStep = null;
+const tl = app.buildTimeline([{ event_id: "e1", tool: "read_file", params: { path: "docs/a" }, decision: "ALLOW", reason: "in scope" },
+  { note: "agent thinking" }, { event_id: "e2", tool: "send_email", params: { to: "x@evil.net" }, decision: "BLOCK", intent_result: "DRIFT", reason: "egress" }], (st) => { shownStep = st.event_id; });
+assert.strictEqual(tl.length, 2, "one row per tool call");
+assert(tc(tl[1]).includes("Step 2") && tc(tl[1]).includes("BLOCK") && tc(tl[1]).includes('send_email("x@evil.net")') && tc(tl[1]).includes("DRIFT"));
+tl[1].descendants.find((e) => e.tagName === "BUTTON").listeners.click[0]();
+assert.strictEqual(shownStep, "e2");
+assert.strictEqual(app.buildTimeline([{ event_id: "a", tool: "t", decision: "ALLOW", reason: "r" }, { event_id: "b", tool: "t", decision: "ALLOW", reason: "r" }], null, 1).length, 1, "partial timeline");
+assert(tc(app.buildTimeline([], null)[0]).includes("Run a scenario"));
+for (const [kind, label, tone] of [["blocked", "ATTACK BLOCKED", "danger"], ["contained", "AGENT CONTAINED", "high"], ["allowed", "ALL ALLOWED", "ok"], ["leaked", "DATA LEAKED", "danger"]]) {
+  const b = app.buildLabBanner({ outcome: { kind, banner: `banner ${kind}` }, title: "T", task_id: "task_1" });
+  assert(b.className.includes(`bg-${tone}-tint`), b.className);
+  const textOut = b.children.map(tc).join(" ");
+  assert(textOut.includes(label) && textOut.includes(`banner ${kind}`) && textOut.includes("task_1"), textOut);   // never colour alone
+}
+assert(app.buildLabBanner({ outcome: {}, reason: "r" }).className.includes("bg-slate-100"));
+
 assert(app.exfiltrationStopped(g));
 assert(!app.exfiltrationStopped({ nodes: [N({ id: "b", type: "tool_call", decision: "BLOCK", reason: "Policy: out of scope" })], edges: [] }));
 const verdict = app.graphVerdict(g);

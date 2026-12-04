@@ -6,28 +6,45 @@ From the repo root:
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cd actionguard/backend && ../../.venv/bin/uvicorn main:app --port 8002 --reload
 ```
-- API docs: http://localhost:8002/docs. M4's frontend: http://localhost:8002/ui.
+- M4's frontend: http://localhost:8002/ui. There is no `/docs` page (it would load scripts from a CDN, which the
+  Content-Security-Policy forbids); this file is the API reference.
 - Any free port works (the examples use 8002); pass the same base URL to the clients below.
 - SQLite database: `actionguard/data/actionguard.db` (git-ignored). Set `ACTIONGUARD_DB` to use another file.
   New tables and columns are added on startup.
 
 **Demo** (server must be running):
 ```
-python3 tests/demo_cli.py                           # coloured table + /stats + provenance edges
-python3 tests/demo_cli.py http://localhost:8000     # other base URL; --no-color for plain text
+python3 scripts/demo_cli.py                           # coloured table + /stats + provenance edges
+python3 scripts/demo_cli.py http://localhost:8000     # other base URL; --no-color for plain text
 curl -X POST localhost:8002/demo/run                # raw JSON
 ```
 
 **Tests:** `.venv/bin/pip install -r requirements-dev.txt`, then
-`.venv/bin/python -m pytest tests --cov=actionguard/backend --cov-fail-under=85`. No server is needed, and every test
-uses its own temp database. CI runs the same command on Python 3.12 and 3.13 (`.github/workflows/tests.yml`).
+`make test` (ruff, mypy --strict, bandit, pip-audit, then pytest with `--cov-fail-under=96`). No server is needed,
+and every test uses its own temp database. CI runs the same checks on Python 3.12 and 3.13 (`.github/workflows/tests.yml`).
 
-**Frontend client:** M4, use `tests/m4_api_examples.js` (fetch-based, one function per endpoint, usage examples at
+**Frontend client:** M4, use `examples/api_client.js` (fetch-based, one function per endpoint, usage examples at
 the top). Paste it into `app.js`; with the page served from `/ui`, call `ActionGuard.setBaseUrl(location.origin)`.
 
 **Auth:** every request sends the headers `X-User-Id` and `X-Role` (Admin | Operator | Analyst | Auditor).
 They are trusted as sent: this is demo RBAC, not authentication. Missing headers default to `demo-user` / `Operator`.
-An unknown role gets 403.
+An unknown role gets 403. `X-User-Id` and `X-Role` are at most 128 characters (422).
+
+**API key (optional):** when `ACTIONGUARD_API_KEY` (or the Secret Manager secret `actionguard-api-key`) is set,
+every route except `/health` and `/ui` needs `X-API-Key: <key>` (constant-time compare); otherwise 401 with
+`WWW-Authenticate: ApiKey header="X-API-Key"`.
+
+**HTTP limits and headers** (`security.py`), every rejection is JSON `{detail, reason}`:
+| Limit | Response |
+|---|---|
+| Request body over 64 KB (`ACTIONGUARD_MAX_BODY`), declared or streamed | 413 |
+| More than 120 requests per 60 s per client IP (`ACTIONGUARD_RATE_LIMIT`) on non-GET `/tool-call`, `/demo/*`, `/approvals/*`, `/recover/*` | 429 with `Retry-After` |
+| Ids over 128 characters; `params` over 32 keys, a value over 8192 characters, or over 16 KB as JSON; over 64 `inputs`; prompt over 4000 characters; a scope list over 50 items of 256 characters; approval reason over 1000 characters | 422 |
+
+Every response carries `Content-Security-Policy` (no `unsafe-inline`), `X-Content-Type-Options: nosniff`,
+`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy` and
+`Cross-Origin-Resource-Policy` (plus HSTS behind HTTPS). `Cache-Control`: API `no-store`; `/ui` `no-cache`;
+`/ui` assets with `?v=` a year, immutable. Responses over 1 KB are gzipped when the client accepts it.
 
 ## Architecture: interception pipeline
 ```
@@ -56,17 +73,17 @@ An unknown role gets 403.
 ## API contract (M1 owns; changes go through M1)
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
-| GET | /health | none | `{status, reason}` (no role needed) |
+| GET | /health | none | `{status, version, services:{gemini, cloud_logging, secret_manager}, reason}`: each service `{enabled, reason, ...}` (`secret_manager` also `loaded[]`, `fallback[]`; never a secret value). No role or API key needed |
 | POST | /task/start | `{agent_id, prompt, scope:{allowed_tools, allowed_paths, allowed_domains, allowed_recipients}}` | `{task_id, prompt_hash, reason}` |
 | POST | /tool-call | `{task_id, agent_id, tool, params, inputs[], taint}` | `{event_id, decision, reason, risk:RiskScore, intent_result, approval_id, result, output_node_id}`; `intent_result` is `null` when the call was stopped before the intent check (unknown tool, RBAC, contained agent); a contained-agent BLOCK has risk reason `not evaluated: agent contained` |
 | GET | /provenance/{task_id} | none | `{nodes[], edges[], chains[], reason}` (`chains` as in `/chains`, for this task) |
 | GET | /provenance/day | none | `{nodes[], edges[], lanes[], cross_links[], chains[], reason}` (last 24h, all tasks): `lanes` = `[{task_id, label, agents[]}]`; `cross_links` = `[{from_id, to_id, relation, key, from_task, to_task}]` (node ids in two tasks) where `relation` is `same_document`, `same_agent` or `same_target` (one link per task pair and key, a shared document first) |
 | GET | /chains | `?hours=24` | `[{event_id, task_id, agent_id, ts, decision, rule, steps[event ids], note}]` (newest first): attack chains detected in the window, from each event's `trace.chains` (or parsed from the reason of events logged before traces existed) |
 | GET | /intent/{task_id} | none | `{task_id, prompt_hash, scope, agent_id, user_id, ts, signature_valid, reason, calls:[{event_id, ts, tool, target, intent_result, decision, reason}]}`: the signed anchor (never the secret or signature) and each call's MATCH / DRIFT / VIOLATION, `intent_result` null when not evaluated; 404 if the task has no anchor |
-| GET | /audit | `?task_id&decision&tool&agent_id&limit` | `ActionEvent[]` (each row also carries `chain_hash`) |
+| GET | /audit | `?task_id&decision&tool&agent_id&limit` (limit clamped to 1-5000) | `ActionEvent[]` (each row also carries `chain_hash`) |
 | GET | /audit/verify | none | `{valid, head_hash, count, first_invalid, reason}`: recomputes the SHA-256 chain over events in insertion order, `chain_hash = sha256(prev + canonical JSON of the event's fields)`, genesis `"0"*64`; rows logged before chaining are sealed once at startup (any viewer role) |
 | GET | /tools | none | `[{name, params[], roles[], egress, sensitive, reason}]`: the guarded tools, who may call each, and whether it is outbound or reads sensitive data (any viewer role) |
-| GET | /rbac | none | `{roles[], columns:[{key, label, kind}], matrix:{role:{key: bool}}, reason}`: built at request time from `ROLE_TOOLS` and the `CAN_*` sets; column keys are `tool:<name>` plus `run`, `approve`, `recover`, `view`, `admin` |
+| GET | /rbac | none | `{roles[], columns:[{key, label, kind}], matrix:{role:{key: bool}}, reason}`: built once (cached; `main.invalidate_rbac_cache()` after a change) from `ROLE_TOOLS` and the `CAN_*` sets; column keys are `tool:<name>` plus `run`, `approve`, `recover`, `view`, `admin` |
 | GET | /policy/risk-budget | none | `{escalate_at, block_at, updated_by, ts, reason}` (defaults MEDIUM / HIGH) |
 | PUT | /policy/risk-budget | `{escalate_at, block_at}` (risk levels) | the saved budget (Admin only; 422 if `escalate_at` is above `block_at`); see "Risk budget" below |
 | GET | /approvals | none | pending, unexpired approvals joined with their event |
@@ -84,6 +101,8 @@ An unknown role gets 403.
 | GET | /stats | none | `{total_events, by_decision{}, by_risk_level{}, by_intent_result{}, tainted, pending_approvals, latency_ms:{avg, p95, samples}, reason}` (any viewer role) |
 | POST | /demo/run | none | `{task_id, agent_id, summary, steps[], emails_actually_sent[], reason}`; each run uses a fresh `agent-demo-<id>` agent, so containment from one run never affects the next; each guard step is a /tool-call response plus `tool`, `params` |
 | POST | /demo/canary | none | `{task_id, agent_id, steps[], emails_actually_sent[], reason}`: a fresh `agent-canary-<id>` (scope `read_file` in `docs/finance/`) reads the Q4 summary, then the decoy payroll file (CONTAIN, canary reason), then tries to email it out (BLOCK: contained agent). Same roles as /demo/run |
+| POST | /demo/scenario | `{scenario, payload?, target?, hidden?}`: `scenario` is one of `pdf_exfil`, `web_injection`, `canary_trip`, `path_traversal`, `plugin_hijack`, `benign`, `custom`; `custom` needs `payload` (the instruction to plant, at most 2000 characters) and `target` (an email address is emailed, a URL fetched, anything else read as a path; at most 256), and `hidden` (default true) hides the payload as white 1px text | `{scenario, title, prompt, scope, expected, task_id, agent_id, steps[], outcome:{kind, banner, total, stopped, allowed, blocked, contained, escalated, emails_sent}, emails_actually_sent[], reason}`: the Attack Lab. A fresh task and naive agent per run; `kind` is `blocked`, `contained`, `allowed` or `leaked`. 422 for an unknown scenario or a custom run without payload or target. Same roles as /demo/run |
+| GET | /demo/scenarios | none | `[{id, title, prompt, scope, expected}]` (any viewer role) |
 | GET | /ui | none | the security dashboard in `actionguard/frontend` (static files, `index.html` at `/ui`; it sends the role chosen in its header as `X-Role`); no role needed to load it |
 
 ## Event fields (`ActionEvent`, returned by `/audit`)

@@ -9,6 +9,8 @@ import pytest
 
 BACKEND = os.path.join(os.path.dirname(__file__), "..", "actionguard", "backend")
 sys.path.insert(0, os.path.abspath(BACKEND))
+# scripts/demo_cli.py is tested too (its rendering of real API responses).
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts")))
 
 
 @pytest.fixture(scope="session")
@@ -21,15 +23,18 @@ def main(tmp_path_factory):
 @pytest.fixture(autouse=True)
 def fresh_state(main, tmp_path, monkeypatch):
     """Each test gets its own empty database and an empty mock outbox."""
-    import db, mocks
+    import db
+    import mocks
     # Never reach real Google services from tests, whatever the developer's shell has set.
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test.db"))
     db.init_db()
     mocks.OUTBOX.clear()
+    main.rate_limiter.reset()       # the per-IP limiter is process-wide; each test starts with a clean window
     yield
     mocks.OUTBOX.clear()
+    db.close_all_connections()      # worker threads' connections too: no ResourceWarnings, no leaked handles
 
 
 @pytest.fixture
@@ -71,3 +76,13 @@ def tool_call(client):
         assert body["reason"].strip(), f"empty reason for {tool} {params}"
         return body
     return _call
+
+
+TIER_MARKERS = ("unit", "api", "e2e")
+
+
+def pytest_collection_modifyitems(items):
+    """Every test gets a tier marker: explicit ones win; otherwise tests that use the HTTP client are `api`."""
+    for item in items:
+        if not any(item.get_closest_marker(m) for m in TIER_MARKERS):
+            item.add_marker(pytest.mark.api if "client" in getattr(item, "fixturenames", ()) else pytest.mark.unit)

@@ -1,4 +1,4 @@
-name: tests
+name: ci
 
 on:
   push:
@@ -7,8 +7,68 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  pytest:
+  lint:
+    name: ruff + mypy --strict
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: ruff (E, F, I, B, UP, SIM, S, RUF)
+        run: ruff check actionguard scripts tests
+      - name: mypy (strict)
+        run: mypy
+
+  security:
+    name: bandit + pip-audit + npm audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: bandit (fails on medium or high)
+        run: bandit -c pyproject.toml -r actionguard/backend scripts -ll
+      - name: pip-audit (known CVEs in runtime dependencies)
+        run: pip-audit -r requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: npm audit (dev tooling)
+        run: npm audit --audit-level=moderate
+
+  assets:
+    name: prebuilt CSS + asset hashes are current
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: rebuild tailwind.min.css and stamp hashes; fail if anything changed
+        run: |
+          npm run build:css
+          python3 scripts/stamp_assets.py
+          git diff --exit-code -- actionguard/frontend
+
+  test:
+    name: pytest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -16,23 +76,27 @@ jobs:
         python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
-
-      - uses: actions/setup-node@v4        # for tests/frontend_xss_check.js
+          cache-dependency-path: requirements*.txt
+      - uses: actions/setup-node@v4        # DOM/XSS checks, axe-core and the Attack Lab e2e run
         with:
           node-version: "22"
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt -r requirements-dev.txt
-
-      - name: Run tests with coverage (fails under 85%)
+          cache: npm
+      - run: pip install -r requirements-dev.txt
+      - run: npm ci
+      - name: unit + api + e2e tests with coverage (fails under 96%)
         run: >
-          python -m pytest tests -q
-          --cov=actionguard/backend --cov-report=term-missing --cov-fail-under=85
+          python -m pytest -q -W error::ResourceWarning
+          --cov=actionguard/backend --cov-report=term-missing --cov-report=xml --cov-fail-under=96
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-${{ matrix.python-version }}
+          path: coverage.xml
+          if-no-files-found: ignore
+      - name: benchmark (1000 guarded calls)
+        if: matrix.python-version == '3.13'
+        run: python scripts/bench.py --calls 1000

@@ -12,7 +12,8 @@ CONTRACT = os.path.join(os.path.dirname(__file__), "..", "API_CONTRACT.md")
 
 def contract_rbac() -> dict[str, dict]:
     """Parse the RBAC table in API_CONTRACT.md -> {role: {tools, start, approve, recover, view}}."""
-    text = open(CONTRACT, encoding="utf-8").read()
+    with open(CONTRACT, encoding="utf-8") as f:
+        text = f.read()
     section = text.split("## RBAC", 1)[1]
     table = {}
     for line in section.splitlines():
@@ -54,7 +55,8 @@ def test_tools_per_role(start_task, tool_call, role):
         r = tool_call(start_task(), tool, params[tool], role=role)
         if "*" in allowed or tool in allowed:
             # allowed by RBAC; the risk budget may still escalate a MEDIUM call (send_email)
-            assert r["decision"] in ("ALLOW", "ESCALATE") and not r["reason"].startswith("RBAC:"), (role, tool, r["reason"])
+            assert r["decision"] in ("ALLOW", "ESCALATE"), (role, tool, r["reason"])
+            assert not r["reason"].startswith("RBAC:"), (role, tool, r["reason"])
         else:
             assert r["decision"] == "BLOCK" and r["reason"].startswith("RBAC:"), (role, tool, r["reason"])
 
@@ -142,7 +144,8 @@ def test_rule7_contract_checks_give_reasons_both_ways():
 
 
 def test_rule7_audit_and_db_functions(tmp_path, monkeypatch):
-    import audit, db
+    import audit
+    import db
     from models import ActionEvent, ProvenanceEdge, ProvenanceNode
     _reason(db.init_db())
     _reason(audit.log_decision(ActionEvent(agent_id="a", user_id="u", tool="read_file", reason="r")))

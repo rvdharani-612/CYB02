@@ -8,3 +8,8 @@ actionguard/data/actionguard.db-*
 .coverage.*
 htmlcov/
 reference/
+node_modules/
+coverage.xml
+.mypy_cache/
+.ruff_cache/
+.env

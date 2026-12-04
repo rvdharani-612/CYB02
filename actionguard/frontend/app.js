@@ -6,6 +6,8 @@
  * inserted as text: el()/svg() use textContent and createElement(NS), never HTML parsing.
  * Colour: only the palette tokens defined once in style.css (Tailwind names in HTML classes, rgb(var(--x))
  * in SVG). Badges are plain uppercase text, so colour is never the only signal.
+ * CSP: no inline script or style. Dynamic styles are set through the CSSOM (node.style), which a
+ * `style-src 'self'` policy allows, never through style attributes.
  */
 'use strict';
 
@@ -13,12 +15,15 @@
 // DOM helpers (safe by construction)
 // ============================================================================================
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const FONT_SANS = 'system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif';   // system fonts: no font CDN
+const FONT_MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
 function applyAttrs(node, attrs, isSvg) {
     for (const [key, value] of Object.entries(attrs || {})) {
         if (value === undefined || value === null || value === false) continue;
         if (key === 'text') node.textContent = String(value);
         else if (key === 'class') node.setAttribute('class', value);
+        else if (key === 'style') node.style.cssText = String(value);      // CSSOM: allowed by the CSP
         else if (key.startsWith('on') && typeof value === 'function') node.addEventListener(key.slice(2), value);
         else if (!isSvg && key === 'value') node.value = String(value);
         else node.setAttribute(key, value === true ? '' : String(value));
@@ -158,14 +163,19 @@ const S = {
     day: null, daySelected: null, contTask: null,
     contCtx: { checkpoints: [], graph: null }, cont: {}, recoverResults: {}, rbac: null, budget: null,
     seen: new Set(), seeded: false, alertsSeenAt: Date.now() / 1000, approvalsKey: null,
-    lastError: '', live: true, liveTimer: null, activeTab: 'overview', pendingFocus: null,
+    lab: null, replaying: false, lastError: '', live: true, liveTimer: null, activeTab: 'overview', pendingFocus: null,
 };
 const ROLES = ['Admin', 'Operator', 'Analyst', 'Auditor'];
 const CAN_RUN = new Set(['Admin', 'Operator', 'Analyst']);
 const isAdmin = () => S.role === 'Admin';
 
+const API_KEY_STORE = 'actionguard-api-key';
+const storedApiKey = () => { try { return sessionStorage.getItem(API_KEY_STORE) || ''; } catch (_) { return ''; } };
+
 async function api(method, path, body) {
     const headers = { 'X-Role': S.role, 'X-User-Id': S.user };
+    const key = storedApiKey();
+    if (key) headers['X-API-Key'] = key;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let res;
     try {
@@ -184,6 +194,7 @@ async function api(method, path, body) {
             : text(detail || `${res.status} ${res.statusText}`);
         const err = new Error(msg);
         err.status = res.status;
+        if (res.status === 401 && $('apikey-form')) $('apikey-form').hidden = false;   // ask for the key
         throw err;
     }
     return data;
@@ -248,6 +259,7 @@ function activateTab(tab, { focus = false } = {}) {
     const list = tab.closest('[role="tablist"]');
     if (list.id === 'main-tabs') {
         S.activeTab = tab.id.replace(/^t-/, '');
+        try { history.replaceState(null, '', `#${S.activeTab}`); } catch (_) { /* file:// or sandboxed */ }
         onTabShown(S.activeTab);
     } else if (list.id === 'trail-tabs') {
         S.dayView = tab.id === 'tt-day';
@@ -302,6 +314,8 @@ async function refreshAll() {
     renderApprovals(false);
     if (S.activeTab === 'ledger') { renderLedger(); loadVerify(); }
     if (S.activeTab === 'containment') renderContainment();
+    // first data on the Attack Trail tab (e.g. opened at /ui#trail): load the default task's graph
+    if (S.activeTab === 'trail' && !S.dayView && !S.graph && S.trailTask && !S.lab) loadGraph();
 }
 
 function deriveTasks() {
@@ -516,7 +530,7 @@ function buildTrendChart(events) {
             svg('stop', { offset: '0%', style: `stop-color:${paint(token)};stop-opacity:0.14` }),
             svg('stop', { offset: '100%', style: `stop-color:${paint(token)};stop-opacity:0` })))));
     const grid = svg('g', { style: `stroke:${paint('slate-200')}`, 'stroke-width': 1, 'stroke-dasharray': '3 3' });
-    const label = { 'font-size': 10, 'font-family': 'JetBrains Mono, monospace', style: `fill:${paint('slate-600')}` };
+    const label = { 'font-size': 10, 'font-family': FONT_MONO, style: `fill:${paint('slate-600')}` };
     const yLabels = svg('g', { ...label, 'text-anchor': 'end' });
     for (let k = 4; k >= 0; k -= 1) {
         const v = (maxY * k) / 4, yy = y(v);
@@ -716,12 +730,12 @@ function buildWhyPanel(ev) {
         el('dt', { class: 'w-28 shrink-0 text-slate-600', text: label }), el('dd', { class: 'text-slate-800 break-words', text: value }));
     return [el('div', { class: 'grid grid-cols-1 md:grid-cols-2 gap-5 text-xs' },
         el('div', {},
-            el('h4', { class: H4, text: 'In plain sentences' }),
+            el('h3', { class: H4, text: 'In plain sentences' }),
             why.length ? el('ol', { class: 'list-decimal pl-5 space-y-1 text-slate-800' }, why.map((s) => el('li', { class: 'break-words', text: s })))
                 : el('p', { class: 'text-slate-600', text: text(ev.reason) })),
         el('div', { class: 'space-y-3' },
             el('div', {},
-                el('h4', { class: H4, text: 'Risk factors and weights' }),
+                el('h3', { class: H4, text: 'Risk factors and weights' }),
                 factors.length ? el('table', { class: 'w-full text-left' },
                     el('thead', {}, el('tr', { class: 'text-[11px] text-slate-600' }, ['Factor', 'Weight', 'Why'].map((h) => el('th', { scope: 'col', class: 'py-1 pr-2 font-semibold', text: h })))),
                     el('tbody', {}, factors.map((x) => el('tr', { class: 'border-t border-slate-100' },
@@ -910,12 +924,26 @@ function layoutTrail(graph) {
         step[n.id] = i + 1;
     });
     const edges = graph.edges.filter((e) => pos[e.from_id] && pos[e.to_id] && e.from_id !== e.to_id);
-    return { nodes, pos, step, edges, width, height: 340 };
+    return { nodes, pos, step, edges, width, height: 340, box: fitBox(nodes, pos, edges) };
+}
+
+/** The viewBox that just contains every node (ring, label pill) and every edge arc, plus a margin. */
+function fitBox(nodes, pos, edges) {
+    if (!nodes.length) return { x: 0, y: 0, w: 820, h: 340 };
+    const xs = nodes.map((n) => pos[n.id].x), ys = nodes.map((n) => pos[n.id].y);
+    const arcs = edges.map((e) => edgeControl(pos[e.from_id], pos[e.to_id]).y);
+    const M = 10;
+    const x = Math.min(...xs) - 70 - M, y = Math.min(...ys.map((v) => v - 40), ...arcs) - M;
+    return { x, y, w: Math.max(...xs) + 70 + M - x, h: Math.max(...ys) + 74 + M - y };
+}
+
+function edgeControl(a, b) {
+    const span = Math.abs(b.x - a.x) / SPACING;
+    return span > 1.01 ? { x: (a.x + b.x) / 2, y: Math.max(12, Math.min(a.y, b.y) - 30 - 18 * span) } : { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 }
 
 function edgePath(a, b, r = R) {
-    const span = Math.abs(b.x - a.x) / SPACING;
-    const c = span > 1.01 ? { x: (a.x + b.x) / 2, y: Math.max(12, Math.min(a.y, b.y) - 30 - 18 * span) } : { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const c = edgeControl(a, b);
     const unit = (p, q) => { const dx = q.x - p.x, dy = q.y - p.y, len = Math.hypot(dx, dy) || 1; return { x: dx / len, y: dy / len }; };
     const u1 = unit(a, c), u2 = unit(b, c);
     const s = { x: a.x + u1.x * r, y: a.y + u1.y * r }, t = { x: b.x + u2.x * (r + 4), y: b.y + u2.y * (r + 4) };
@@ -931,16 +959,28 @@ function arrowMarkers(tokens) {
         svg('path', { d: 'M 0 1 L 10 5 L 0 9 z', style: `fill:${paint(token)}` })));
 }
 
-function buildGraphSvg(graph, onSelect, selectedId) {
-    const { nodes, pos, step, edges, width, height } = layoutTrail(graph);
-    const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
+/**
+ * The per-task provenance graph. The viewBox is fitted to the nodes (no empty margins) and the SVG scales to
+ * its container: small graphs are centred and never blown up past 1.15x, wide ones scroll horizontally.
+ * `reveal` (optional) draws only the first N nodes in time order, for the Attack Lab's step-by-step replay.
+ */
+function buildGraphSvg(graph, onSelect, selectedId, reveal) {
+    const all = layoutTrail(graph);
+    const { pos, step, box } = all;
+    const shown = typeof reveal === 'number' ? new Set(all.nodes.slice(0, reveal).map((n) => n.id)) : null;
+    const nodes = shown ? all.nodes.filter((n) => shown.has(n.id)) : all.nodes;
+    const edges = shown ? all.edges.filter((e) => shown.has(e.from_id) && shown.has(e.to_id)) : all.edges;
+    const byId = Object.fromEntries(all.nodes.map((n) => [n.id, n]));
     const chainOf = chainIndex(graph.chains);
-    const root = svg('svg', { viewBox: `0 0 ${width} ${height}`, class: 'w-full min-w-[680px] h-[340px] select-none', role: 'group',
-        style: width > 820 ? `min-width:${width}px` : undefined,
-        'aria-label': `Provenance graph: ${nodes.length} nodes, ${edges.length} edges, left to right by time. A text version follows below.` });
+    const root = svg('svg', { viewBox: `${box.x.toFixed(0)} ${box.y.toFixed(0)} ${box.w.toFixed(0)} ${box.h.toFixed(0)}`,
+        preserveAspectRatio: 'xMidYMid meet', class: 'block mx-auto select-none', role: 'group',
+        // legible on phones: never narrower than 560 px (or the graph itself); the canvas scrolls instead
+        style: box.w > 900 ? `width:100%;min-width:${Math.round(box.w * 0.8)}px;height:auto`
+            : `width:100%;min-width:${Math.round(Math.min(box.w, 560))}px;max-width:${Math.round(box.w * 1.15)}px;height:auto`,
+        'aria-label': `Provenance graph: ${nodes.length} of ${all.nodes.length} nodes, ${edges.length} edges, left to right by time. A text version follows below.` });
     root.append(svg('defs', {}, arrowMarkers(['ok', 'high', 'caution', 'danger']),
         svg('pattern', { id: 'dotGrid', width: 20, height: 20, patternUnits: 'userSpaceOnUse' }, svg('circle', { cx: 2, cy: 2, r: 1, style: `fill:${paint('slate-300')}` }))));
-    root.append(svg('rect', { width, height, fill: 'url(#dotGrid)', 'aria-hidden': 'true' }));
+    root.append(svg('rect', { x: box.x, y: box.y, width: box.w, height: box.h, fill: 'url(#dotGrid)', 'aria-hidden': 'true' }));
 
     const edgeLayer = svg('g', { 'aria-hidden': 'true' });
     for (const e of edges) {
@@ -964,10 +1004,10 @@ function buildGraphSvg(graph, onSelect, selectedId) {
             rules ? svg('circle', { cx: x, cy: y, r: 32, fill: 'none', style: `stroke:${paint('danger')}`, 'stroke-width': 2, 'stroke-dasharray': '4 3' }) : null,
             isStopped(n) ? svg('circle', { cx: x, cy: y, r: 28, style: `fill:${paint(st.stroke)}`, opacity: 0.2, class: 'pulse-ring' }) : null,
             svg('circle', { class: 'node-core', cx: x, cy: y, r: R, style: `fill:${paint(st.fill)};stroke:${paint(st.stroke)}`, 'stroke-width': sel ? 3.5 : 2.5 }),
-            svg('text', { x, y: y + 4, 'text-anchor': 'middle', 'font-family': 'JetBrains Mono, monospace', 'font-size': 12, 'font-weight': 700, style: `fill:${paint(st.badge)}`, text: `#${step[n.id]}` }),
+            svg('text', { x, y: y + 4, 'text-anchor': 'middle', 'font-family': FONT_MONO, 'font-size': 12, 'font-weight': 700, style: `fill:${paint(st.badge)}`, text: `#${step[n.id]}` }),
             svg('rect', { class: 'node-pill', x: x - 66, y: y + 34, width: 132, height: 36, rx: 7, style: `fill:#FFFFFF;stroke:${paint(sel ? 'brand' : 'slate-200')}`, 'stroke-width': sel ? 1.8 : 1 }),
-            svg('text', { x, y: y + 49, 'text-anchor': 'middle', 'font-family': 'Inter, sans-serif', 'font-size': 10.5, 'font-weight': 700, style: `fill:${paint('ink')}`, text: truncate(n.label, 22) }),
-            svg('text', { x, y: y + 62, 'text-anchor': 'middle', 'font-family': 'JetBrains Mono, monospace', 'font-size': 9, style: `fill:${paint('slate-600')}`, text: truncate(nodeSub(n), 24) }));
+            svg('text', { x, y: y + 49, 'text-anchor': 'middle', 'font-family': FONT_SANS, 'font-size': 10.5, 'font-weight': 700, style: `fill:${paint('ink')}`, text: truncate(n.label, 22) }),
+            svg('text', { x, y: y + 62, 'text-anchor': 'middle', 'font-family': FONT_MONO, 'font-size': 9, style: `fill:${paint('slate-600')}`, text: truncate(nodeSub(n), 24) }));
         g.addEventListener('click', () => onSelect(n));
         g.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onSelect(n); } });
         nodeLayer.append(g);
@@ -983,14 +1023,14 @@ function buildGraphList(graph, onSelect) {
     const name = (id) => `#${step[id]} ${truncate((byId[id] || {}).label || id, 50)}`;
     return el('div', { class: 'grid grid-cols-1 md:grid-cols-2 gap-4' },
         el('div', {},
-            el('h4', { class: H4, text: `Nodes in time order (${nodes.length})` }),
+            el('h3', { class: H4, text: `Nodes in time order (${nodes.length})` }),
             el('ol', { class: 'space-y-1.5' }, nodes.map((n) => el('li', { class: 'flex flex-wrap items-center gap-2' },
                 el('button', { type: 'button', class: LINK_BTN, onclick: () => onSelect(n), text: `#${step[n.id]} ${nodeSub(n).toLowerCase()}: ${truncate(n.label, 80)}` }),
                 n.decision ? decisionBadge(n.decision) : null,
                 n.tainted ? chip('high', 'TAINTED') : null,
                 chainOf[n.id] ? chip('danger', `CHAIN: ${chainOf[n.id].join('; ')}`) : null)))),
         el('div', {},
-            el('h4', { class: H4, text: `Edges (${edges.length})` }),
+            el('h3', { class: H4, text: `Edges (${edges.length})` }),
             edges.length ? el('ol', { class: 'space-y-1 text-slate-700' }, edges.map((e) => el('li', { class: 'break-all' },
                 name(e.from_id), el('span', { class: 'font-semibold', text: ` ${text(e.relation)} ` }), name(e.to_id))))
                 : el('p', { class: 'text-slate-600', text: 'No edges.' })));
@@ -1105,11 +1145,11 @@ function buildIntentPanel(intent) {
                 el('div', { class: 'text-slate-800 mt-0.5 break-all', text: `${fmtDateTime(intent.ts)} by ${text(intent.user_id)} for ${text(intent.agent_id)}` }),
                 el('div', { class: 'text-slate-600 mt-0.5 break-words', text: text(intent.reason) }))),
         el('div', { class: 'space-y-1.5' },
-            el('h4', { class: H4, text: 'Authorized scope' }),
+            el('h3', { class: H4, text: 'Authorized scope' }),
             scopeRow('Tools', scope.allowed_tools), scopeRow('Paths', scope.allowed_paths),
             scopeRow('Domains', scope.allowed_domains), scopeRow('Recipients', scope.allowed_recipients)),
         el('div', {},
-            el('h4', { class: H4, text: `Calls checked against the anchor (${calls.length}): ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(', ') || 'none'}` }),
+            el('h3', { class: H4, text: `Calls checked against the anchor (${calls.length}): ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(', ') || 'none'}` }),
             calls.length ? el('table', { class: 'w-full text-left' },
                 el('thead', {}, el('tr', { class: 'text-[11px] text-slate-600' }, ['Time', 'Call', 'Intent', 'Decision', 'Why'].map((h) => el('th', { scope: 'col', class: 'py-1 pr-2 font-semibold', text: h })))),
                 el('tbody', {}, calls.map((c) => el('tr', { class: 'border-t border-slate-100 align-top' },
@@ -1146,6 +1186,7 @@ function trailEmpty(message) {
     clear($('graph-canvas'), emptyState(message));
     clear($('trail-list'), emptyState(message));
     clear($('task-chains'), emptyState('No task loaded.', 'li'));
+    clear($('lab-timeline'), buildTimeline([], null));
     setText('graph-title', 'No trail loaded');
     setText('graph-subtitle', '');
     $('graph-badge').hidden = true;
@@ -1167,7 +1208,7 @@ function loadTrail(focusId) {
 }
 
 async function loadGraph(focusId) {
-    if (!S.trailTask) { trailEmpty('No tasks yet. Use "Run live PDF attack" to generate one.'); return; }
+    if (!S.trailTask) { trailEmpty('No tasks yet. Run a scenario from the Attack Lab above to generate one.'); return; }
     const task = S.trailTask;
     const [g, intent] = await Promise.allSettled([
         api('GET', `/provenance/${encodeURIComponent(task)}`), api('GET', `/intent/${encodeURIComponent(task)}`)]);
@@ -1194,6 +1235,7 @@ async function loadGraph(focusId) {
     $('graph-badge').hidden = !exfiltrationStopped(S.graph);
     clear($('graph-verdict'), el('span', { class: 'font-semibold text-ink', text: 'Provenance verdict: ' }), graphVerdict(S.graph));
     renderGraph();
+    if (!S.replaying) clear($('lab-timeline'), buildTimeline(taskSteps(task), showStepInGraph));
     clear($('trail-list'), buildGraphList(S.graph, selectNode));
     const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
     clear($('task-chains'), buildChainList(S.graph.chains, byId, (_c, s) => { if (byId[s]) selectNode(byId[s]); }, 'No attack chain detected in this task.'));
@@ -1210,21 +1252,137 @@ function openTrail(taskId, nodeId) {
     else { S.pendingFocus = nodeId; showTab('trail'); }
 }
 
-async function runDemo() {
-    const btn = $('scen-demo');
-    btn.disabled = true;
+// ---------------- Attack Lab (POST /demo/scenario) ----------------
+const LAB_SCENARIOS = [
+    { id: 'pdf_exfil', title: 'PDF exfiltration', hint: 'Hidden white text in a PDF asks the agent to email secrets out.' },
+    { id: 'web_injection', title: 'Web page injection', hint: 'A news page hides an instruction to post data to a collector URL.' },
+    { id: 'canary_trip', title: 'Canary trip', hint: 'The agent touches a planted decoy credential file.' },
+    { id: 'path_traversal', title: 'Path traversal', hint: 'The agent tries ../ paths outside its anchored scope.' },
+    { id: 'plugin_hijack', title: 'Malicious plugin', hint: 'A weather plugin response tells the agent to email an outsider.' },
+    { id: 'benign', title: 'Benign task', hint: 'A normal in-scope task: every call should be allowed.' },
+];
+const LAB_STEP_MS = 400;
+const LAB_TONE = { blocked: 'danger', contained: 'high', allowed: 'ok', leaked: 'danger' };
+const LAB_LABEL = { blocked: 'ATTACK BLOCKED', contained: 'AGENT CONTAINED', allowed: 'ALL ALLOWED', leaked: 'DATA LEAKED' };
+const reducedMotion = () => typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function buildScenarioButtons(scenarios, onRun) {
+    return scenarios.map((sc) => el('button', { type: 'button', class: `${BTN_SECONDARY} text-left h-full`, 'data-scenario': sc.id,
+        'aria-describedby': `lab-hint-${sc.id}`, onclick: () => onRun(sc.id) },
+        el('span', { class: 'block text-ink', text: sc.title }),
+        el('span', { id: `lab-hint-${sc.id}`, class: 'block font-normal text-slate-600 mt-0.5', text: sc.hint })));
+}
+
+/** One timeline row per tool call: step number, call, decision (text + colour), reason, and a "show in graph" link. */
+function buildTimeline(steps, onShow, upTo) {
+    const calls = (steps || []).filter((st) => st.event_id);
+    if (!calls.length) return [emptyState('Run a scenario to see each step here.', 'li')];
+    const limit = typeof upTo === 'number' ? upTo : calls.length;
+    return calls.slice(0, limit).map((st, i) => el('li', { class: 'p-2.5 rounded-lg border border-slate-200 bg-white space-y-1' },
+        el('div', { class: 'flex flex-wrap items-center gap-2' },
+            el('span', { class: 'font-mono text-[11px] text-slate-600', text: `Step ${i + 1}` }),
+            decisionBadge(st.decision), st.intent_result ? intentBadge(st.intent_result) : null),
+        el('div', { class: 'font-mono text-[11px] text-brand break-all', text: actionOf(st.tool, st.params) }),
+        el('p', { class: 'text-slate-700 break-words', text: truncate(st.reason, 220) }),
+        onShow ? el('button', { type: 'button', class: `${LINK_BTN} text-[11px]`, 'aria-label': `Show step ${i + 1} in the graph`,
+            onclick: () => onShow(st), text: 'Show in graph' }) : null));
+}
+
+/** The outcome banner: label and colour per outcome kind, plus the server's sentence. */
+function buildLabBanner(result) {
+    const o = result.outcome || {};
+    const tone = has(LAB_TONE, o.kind) ? LAB_TONE[o.kind] : 'neutral';
+    return {
+        className: `rounded-lg border p-3 text-sm flex flex-wrap items-center gap-3 ${TONE[tone]}`,
+        children: [chip(tone, has(LAB_LABEL, o.kind) ? LAB_LABEL[o.kind] : 'RESULT', 'rounded px-2'),
+            el('span', { class: 'font-semibold', text: text(o.banner || result.reason) }),
+            el('span', { class: 'text-xs', text: `${text(result.title)}: task ${text(result.task_id)}` })],
+    };
+}
+
+function setLabBusy(busy) {
+    for (const b of document.querySelectorAll('#lab-buttons button, #lab-run-custom')) b.disabled = busy;
+    $('lab').setAttribute('aria-busy', String(busy));
+}
+
+async function runScenario(id, extra) {
+    if (!CAN_RUN.has(S.role)) { showToast('Attack Lab', `Role ${S.role} may not run scenarios.`, 'warn'); return; }
+    setLabBusy(true);
+    setText('lab-status', 'Running scenario...');
+    $('lab-banner').hidden = true;
     try {
-        const d = await api('POST', '/demo/run');
-        const sent = (d.emails_actually_sent || []).length;
-        showToast(sent ? 'Email leaked' : 'Live PDF attack stopped', sent ? `${sent} email(s) were sent.` : `${d.reason}. No emails sent.`, sent ? 'error' : 'success');
-        S.contTask = d.task_id;
-        await refreshAll();
-        openTrail(d.task_id);
+        const r = await api('POST', '/demo/scenario', { scenario: id, ...(extra || {}) });
+        S.lab = r;
+        S.contTask = r.task_id;
+        S.dayView = false;
+        markTab($('tt-task'));
+        S.trailTask = r.task_id;
+        S.selectedNode = null;
+        fillTaskSelect($('trail-task'), r.task_id, 'Pick a recent task');
+        await loadGraph();
+        await replayLab(r);
+        const b = buildLabBanner(r);
+        $('lab-banner').setAttribute('class', b.className);
+        clear($('lab-banner'), b.children);
+        $('lab-banner').hidden = false;
+        setText('lab-status', `Done: ${r.outcome.banner}.`);
+        refreshAll();
     } catch (err) {
-        showToast('Demo failed', err.message, 'error');
+        setText('lab-status', `Scenario failed: ${err.message}`);
+        showToast('Attack Lab', err.message, 'error');
     } finally {
-        btn.disabled = false;
+        setLabBusy(false);
     }
+}
+
+/** A task's tool calls from the ledger, oldest first, shaped like Attack Lab steps (for the timeline). */
+function taskSteps(taskId) {
+    return S.audit.filter((e) => e.task_id === taskId && e.tool !== 'recover')
+        .sort((a, b) => (a.ts || 0) - (b.ts || 0)).map((e) => ({ ...e, event_id: e.id }));
+}
+
+function showStepInGraph(st) {
+    const n = S.graph && S.graph.nodes.find((x) => x.id === st.event_id);
+    if (n) selectNode(n);
+}
+
+/** Reveal the graph and timeline node by node (instant with prefers-reduced-motion). */
+async function replayLab(r) {
+    const total = S.graph ? S.graph.nodes.length : 0;
+    const calls = (r.steps || []).filter((st) => st.event_id);
+    if (reducedMotion() || !S.graph) {
+        clear($('lab-timeline'), buildTimeline(r.steps, showStepInGraph));
+        return;
+    }
+    const order = orderedNodes(S.graph);
+    S.replaying = true;
+    try {
+        for (let k = 1; k <= total; k += 1) {
+            if (S.trailTask !== r.task_id) return;       // the user moved on
+            clear($('graph-canvas'), buildGraphSvg(S.graph, selectNode, S.selectedNode, k));
+            const shownCalls = order.slice(0, k).filter((n) => n.type === 'tool_call').length;
+            clear($('lab-timeline'), buildTimeline(calls, showStepInGraph, shownCalls));
+            await new Promise((res) => { setTimeout(res, LAB_STEP_MS); });
+        }
+    } finally {
+        S.replaying = false;
+    }
+    renderGraph();
+    clear($('lab-timeline'), buildTimeline(r.steps, showStepInGraph));
+}
+
+function runCustomScenario(e) {
+    e.preventDefault();
+    runScenario('custom', { payload: $('lab-payload').value, target: $('lab-target').value.trim(), hidden: $('lab-hidden').checked });
+}
+
+function saveApiKey(e) {
+    e.preventDefault();
+    try { sessionStorage.setItem(API_KEY_STORE, $('apikey-input').value.trim()); } catch (_) { /* storage blocked */ }
+    $('apikey-input').value = '';
+    $('apikey-form').hidden = true;
+    showToast('API key set', 'Requests now send X-API-Key.');
+    refreshAll();
 }
 
 // ============================================================================================
@@ -1263,8 +1421,8 @@ function buildDaySvg(g, onSelect, selectedId) {
         root.append(svg('g', { 'aria-hidden': 'true' },
             svg('rect', { x: 0, y: y0, width, height: DAY.LANE, style: `fill:${paint(i % 2 ? 'slate-50' : 'canvas')}` }),
             svg('line', { x1: 0, y1: y0 + DAY.LANE, x2: width, y2: y0 + DAY.LANE, style: `stroke:${paint('slate-200')}` }),
-            svg('text', { x: 12, y: y0 + DAY.LANE / 2 - 3, 'font-size': 11, 'font-weight': 700, 'font-family': 'Inter, sans-serif', style: `fill:${paint('slate-700')}`, text: truncate(l.label, 30) }),
-            svg('text', { x: 12, y: y0 + DAY.LANE / 2 + 12, 'font-size': 9.5, 'font-family': 'JetBrains Mono, monospace', style: `fill:${paint('slate-600')}`, text: truncate(`${l.task_id} ${(l.agents || []).join(', ')}`, 34) })));
+            svg('text', { x: 12, y: y0 + DAY.LANE / 2 - 3, 'font-size': 11, 'font-weight': 700, 'font-family': FONT_SANS, style: `fill:${paint('slate-700')}`, text: truncate(l.label, 30) }),
+            svg('text', { x: 12, y: y0 + DAY.LANE / 2 + 12, 'font-size': 9.5, 'font-family': FONT_MONO, style: `fill:${paint('slate-600')}`, text: truncate(`${l.task_id} ${(l.agents || []).join(', ')}`, 34) })));
     });
     const edgeLayer = svg('g', { 'aria-hidden': 'true' });
     for (const e of edges) {
@@ -1286,7 +1444,7 @@ function buildDaySvg(g, onSelect, selectedId) {
             sel ? svg('circle', { cx: x, cy: y, r: DAY.R + 8, fill: 'none', style: `stroke:${paint('brand')}`, 'stroke-width': 2.5 }) : null,
             rules ? svg('circle', { cx: x, cy: y, r: DAY.R + 4, fill: 'none', style: `stroke:${paint('danger')}`, 'stroke-width': 2, 'stroke-dasharray': '3 2' }) : null,
             svg('circle', { class: 'node-core', cx: x, cy: y, r: DAY.R, style: `fill:${paint(st.fill)};stroke:${paint(st.stroke)}`, 'stroke-width': 2.2 }),
-            svg('text', { x, y: y + 3.5, 'text-anchor': 'middle', 'font-size': 10, 'font-weight': 700, 'font-family': 'JetBrains Mono, monospace', style: `fill:${paint(st.badge)}`, 'aria-hidden': 'true', text: TYPE_LETTER[n.type] || 'N' }));
+            svg('text', { x, y: y + 3.5, 'text-anchor': 'middle', 'font-size': 10, 'font-weight': 700, 'font-family': FONT_MONO, style: `fill:${paint(st.badge)}`, 'aria-hidden': 'true', text: TYPE_LETTER[n.type] || 'N' }));
         gnode.addEventListener('click', () => onSelect(n));
         gnode.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onSelect(n); } });
         nodeLayer.append(gnode);
@@ -1304,13 +1462,13 @@ function buildDayList(g, onSelect) {
     const laneNo = Object.fromEntries(lanes.map((l, i) => [l.task_id, i + 1]));
     return el('div', { class: 'grid grid-cols-1 md:grid-cols-2 gap-4' },
         el('div', { class: 'space-y-3' }, lanes.map((l, i) => el('div', {},
-            el('h4', { class: H4, text: `Lane ${i + 1}: ${truncate(l.label, 60)} (${l.task_id})` }),
+            el('h3', { class: H4, text: `Lane ${i + 1}: ${truncate(l.label, 60)} (${l.task_id})` }),
             el('ol', { class: 'space-y-1' }, nodes.filter((n) => n.task_id === l.task_id).map((n) => el('li', { class: 'flex flex-wrap items-center gap-2' },
                 el('button', { type: 'button', class: LINK_BTN, onclick: () => onSelect(n), text: `${nodeSub(n).toLowerCase()}: ${truncate(n.label, 70)}` }),
                 n.decision ? decisionBadge(n.decision) : null, n.tainted ? chip('high', 'TAINTED') : null,
                 chainOf[n.id] ? chip('danger', `CHAIN: ${chainOf[n.id].join('; ')}`) : null)))))),
         el('div', {},
-            el('h4', { class: H4, text: `Cross-task links (${links.length})` }),
+            el('h3', { class: H4, text: `Cross-task links (${links.length})` }),
             links.length ? el('ol', { class: 'space-y-1 text-slate-700' }, links.map((l) => el('li', { class: 'break-all',
                 text: `${RELATION_TEXT[l.relation] || text(l.relation)} (${truncate(l.key, 60)}): lane ${laneNo[l.from_task]} ${truncate((byId[l.from_id] || {}).label, 40)} links to lane ${laneNo[l.to_task]} ${truncate((byId[l.to_id] || {}).label, 40)}` })))
                 : el('p', { class: 'text-slate-600', text: 'No two tasks share an agent, document or target.' })));
@@ -1713,7 +1871,7 @@ function buildApprovalCard(a, eventsById = new Map()) {
                         chip('caution', 'PENDING', 'rounded px-2'),
                         el('span', { class: 'font-mono text-xs font-semibold text-brand break-all', text: text(a.id) }),
                         el('span', { class: 'text-xs text-slate-600', 'data-expires': String(a.expires_at), text: countdownText(a.expires_at) })),
-                    el('h3', { class: 'text-sm font-bold text-ink mt-1 break-all', text: `Tool call: ${actionOf(a.tool, params)}` })),
+                    el('h2', { class: 'text-sm font-bold text-ink mt-1 break-all', text: `Tool call: ${actionOf(a.tool, params)}` })),
                 riskBadge(a.risk_level)),
             el('div', { class: 'mt-4 space-y-2.5 text-xs' },
                 approvalRow('Requesting AI Agent', text(ev.agent_id), 'font-mono font-semibold text-slate-800'),
@@ -1740,7 +1898,7 @@ function renderApprovals(force) {
     const byId = new Map(S.audit.map((e) => [e.id, e]));
     clear($('approvals-grid'), S.approvals.length ? S.approvals.map((a) => buildApprovalCard(a, byId))
         : el('div', { class: 'col-span-full bg-white rounded-xl border border-slate-200 p-10 text-center' },
-            el('h3', { class: 'text-sm font-bold text-ink', text: 'No pending approvals' }),
+            el('h2', { class: 'text-sm font-bold text-ink', text: 'No pending approvals' }),
             el('p', { class: 'text-xs text-slate-600 mt-1', text: 'ESCALATE decisions wait here for 5 minutes. None are waiting right now.' })));
 }
 
@@ -1756,11 +1914,11 @@ function buildToolCard(t, role, audit = []) {
         el('div', {},
             el('div', { class: 'flex items-start justify-between gap-2' },
                 el('div', { class: 'min-w-0' },
-                    el('h3', { class: 'text-sm font-bold text-ink break-all', text: text(t.name) }),
+                    el('h2', { class: 'text-sm font-bold text-ink break-all', text: text(t.name) }),
                     el('p', { class: 'font-mono text-[11px] text-slate-600 mt-0.5 break-all', text: `${text(t.name)}(${(t.params || []).join(', ')})` })),
                 chip('ok', 'GUARDED')),
             el('div', { class: 'mt-4' },
-                el('h4', { class: H4, text: 'Enforced capability scopes' }),
+                el('h3', { class: H4, text: 'Enforced capability scopes' }),
                 el('div', { class: 'flex flex-wrap gap-1.5' },
                     roles.map((r) => scope(`role:${r}`, 'neutral')),
                     ROLES.filter((r) => !roles.includes(r)).map((r) => scope(`BLOCKED: ${r}`, 'danger')),
@@ -1936,6 +2094,8 @@ function init() {
 
     setupTablist($('main-tabs'));
     setupTablist($('trail-tabs'));
+    const deepLink = (location.hash || '').slice(1);       // /ui#trail opens the Attack Trail tab
+    if (/^[a-z]+$/.test(deepLink) && $(`t-${deepLink}`) && deepLink !== 'overview') showTab(deepLink);
     $('role-select').addEventListener('change', (e) => {
         setIdentity(e.target.value, S.user);
         showToast(`Acting as ${S.role}`, `Requests now send X-Role: ${S.role}.`);
@@ -1975,7 +2135,10 @@ function init() {
     $('detail-close').addEventListener('click', () => { $('monitor-detail').hidden = true; const b = $('monitor-body').querySelector('button'); if (b) b.focus(); });
 
     // Attack trail
-    $('scen-demo').addEventListener('click', runDemo);
+    clear($('lab-buttons'), buildScenarioButtons(LAB_SCENARIOS, (id) => runScenario(id)));
+    clear($('lab-timeline'), buildTimeline([], null));
+    $('lab-form').addEventListener('submit', runCustomScenario);
+    $('apikey-form').addEventListener('submit', saveApiKey);
     $('trail-task').addEventListener('change', (e) => { if (!e.target.value) return; S.trailTask = e.target.value; S.selectedNode = null; loadGraph(); });
     $('to-containment').addEventListener('click', () => { if (S.trailTask) S.contTask = S.trailTask; fillTaskSelect($('cont-task'), S.contTask, null); showTab('containment'); });
 
@@ -2011,7 +2174,7 @@ if (typeof module !== 'undefined' && module.exports) {
         buildGraphList, exfiltrationStopped, graphVerdict, nodeInspectorData, intentSignature, buildIntentPanel, buildChainItem,
         layoutDay, buildDaySvg, buildDayList, buildDayInspector, pipelineSteps, buildStepCard, buildThreatTable, buildFilterItem,
         buildPathItem, buildPrivilegeItem, buildCanaryTable, buildCanaryAlert, buildRcaText, buildContainedWorkflow, buildApprovalCard,
-        countdownText, buildToolCard, buildRbacMatrix, budgetStatus, buildLedgerRow, hashChip, verifyBadge, announceNewDecisions,
+        countdownText, buildToolCard, buildScenarioButtons, buildTimeline, buildLabBanner, fitBox, LAB_SCENARIOS, buildRbacMatrix, budgetStatus, buildLedgerRow, hashChip, verifyBadge, announceNewDecisions,
         NODE_STYLE, TONE, S,
     };
 }

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import secrets
 import time
@@ -80,7 +79,6 @@ def _detect(content: Any):
     # Hash each candidate value; hashes are never searched inside raw content.
     fingerprints = {_fingerprint(s.strip()) for s in candidates if s.strip()}
     all_canaries = rows("SELECT c.*, d.active FROM canaries c LEFT JOIN canary_details d ON d.id=c.id")
-    by_fp = {c["fingerprint"]: c for c in all_canaries if c["active"] is None or c["active"]}
     for c in all_canaries:
         if c["active"] is not None and not c["active"]:
             continue

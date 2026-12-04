@@ -1,6 +1,11 @@
-# Build the image, push it to Artifact Registry, and deploy it to Cloud Run.
+# Test, build, push to Artifact Registry, and deploy to Cloud Run, in one command:
 #   gcloud builds submit --config cloudbuild.yaml
-# One-time setup (repository, secrets, IAM) is in README.md, "Deploy to Google Cloud Run".
+# One-time setup (Artifact Registry repo, secrets, IAM) is in README.md, "Google Cloud Architecture".
+#
+# Secrets never appear in this file or the image:
+#   actionguard-secret   -> ACTIONGUARD_SECRET (HMAC key for intent anchors; required: ENV=production refuses the dev key)
+#   gemini-api-key       -> GEMINI_API_KEY     (optional second-opinion injection detector)
+#   actionguard-api-key  -> read by the app itself from Secret Manager at startup (optional X-API-Key auth)
 substitutions:
   _REGION: us-central1
   _REPO: actionguard
@@ -8,9 +13,17 @@ substitutions:
   _IMAGE: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${BUILD_ID}
 
 steps:
+  - id: test
+    name: python:3.13-slim
+    entrypoint: sh
+    args:
+      - -c
+      - pip install -q -r requirements-dev.txt && python -m pytest -q -m "unit or api" --cov=actionguard/backend --cov-fail-under=96
+
   - id: build
     name: gcr.io/cloud-builders/docker
     args: ["build", "-t", "${_IMAGE}", "."]
+    waitFor: ["test"]
 
   - id: push
     name: gcr.io/cloud-builders/docker
@@ -27,8 +40,20 @@ steps:
       - --region=${_REGION}
       - --no-allow-unauthenticated          # RBAC headers are not authentication; keep the service private
       - --max-instances=1                   # SQLite lives in the instance; one instance keeps one audit log
-      - --set-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID}
+      - --cpu=1
+      - --memory=512Mi
+      - --set-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},ENV=production,ACTIONGUARD_TRUST_PROXY=1
       - --set-secrets=ACTIONGUARD_SECRET=actionguard-secret:latest,GEMINI_API_KEY=gemini-api-key:latest
+
+  - id: smoke
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: sh
+    args:
+      - -c
+      - |
+        URL=$(gcloud run services describe ${_SERVICE} --region=${_REGION} --format='value(status.url)')
+        TOKEN=$(gcloud auth print-identity-token --audiences="$$URL")
+        curl -fsS -H "Authorization: Bearer $$TOKEN" "$$URL/health"
 
 images:
   - ${_IMAGE}

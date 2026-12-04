@@ -22,7 +22,8 @@ def test_risk_budget_defaults_and_admin_only_update(client):
     assert client.get("/policy/risk-budget", headers=headers()).json()["escalate_at"] == "HIGH"   # persisted
     bad = client.put("/policy/risk-budget", headers=ADMIN, json={"escalate_at": "HIGH", "block_at": "LOW"})
     assert bad.status_code == 422 and "must not be above" in bad.json()["detail"]
-    assert client.put("/policy/risk-budget", headers=ADMIN, json={"escalate_at": "NOPE", "block_at": "HIGH"}).status_code == 422
+    bad = {"escalate_at": "NOPE", "block_at": "HIGH"}
+    assert client.put("/policy/risk-budget", headers=ADMIN, json=bad).status_code == 422
 
 
 def test_corrupt_budget_value_falls_back_to_the_strict_default(client):
@@ -121,7 +122,8 @@ def test_approval_runs_the_sanitized_params(client, start_task, tool_call):
                     json={"approve": True, "reason": "ok"}).json()
     assert a["decision"] == "ALLOW" and OUTBOX[-1]["body"] == "Quarterly numbers attached."
     ev = next(e for e in client.get("/audit", headers=headers()).json() if e["id"] == a["event_id"])
-    assert ev["role"] == "Operator" and ev["trace"]["reviewer"] == "approver-1" and ev["trace"]["stage"] == "human_approval"
+    assert ev["role"] == "Operator" and ev["trace"]["reviewer"] == "approver-1"
+    assert ev["trace"]["stage"] == "human_approval"
     assert ev["trace"]["escalated_event"] == r["event_id"]
 
 
@@ -158,7 +160,7 @@ def test_threat_levels_and_privilege_restore(client, start_task, tool_call):
     hit = levels[d["agent_id"]]
     assert (hit["severity"], hit["response"], hit["contained"]) == ("CRITICAL", "CONTAIN_ALERT", True)
     assert (hit["permissions"], hit["status"]) == ("READ_ONLY", "RUNNING")
-    calm = [r for a, r in levels.items() if a != d["agent_id"]][0]
+    calm = next(r for a, r in levels.items() if a != d["agent_id"])
     assert calm["response"] == "LOG" and calm["permissions"] == "FULL" and calm["status"] == "RUNNING"
 
     agents = client.get("/containment/agents", headers=headers()).json()
@@ -177,7 +179,8 @@ def test_quarantined_paths_release(client):
     p = next(p for p in paths if p["path"] == "docs/finance/payroll_backup.csv")
     body = {"path": p["path"], "task_id": p["task_id"]}
     assert p["task_id"] == d["task_id"]
-    assert client.post("/containment/paths/release", headers=headers("Operator", "approver-1"), json=body).status_code == 403
+    operator = headers("Operator", "approver-1")
+    assert client.post("/containment/paths/release", headers=operator, json=body).status_code == 403
     r = client.post("/containment/paths/release", headers=ADMIN, json=body)
     assert r.status_code == 200 and r.json()["released"]
     assert all(x["path"] != p["path"] for x in client.get("/containment/paths", headers=headers()).json())
@@ -199,7 +202,8 @@ def test_rbac_matrix_is_built_from_the_code(client, main):
     m = client.get("/rbac", headers=headers("Auditor")).json()
     assert m["roles"] == [r.value for r in main.ROLE_ORDER]
     keys = [c["key"] for c in m["columns"]]
-    assert {"tool:read_file", "tool:send_email", "tool:http_get", "run", "approve", "recover", "view", "admin"} <= set(keys)
+    expected = {"tool:read_file", "tool:send_email", "tool:http_get", "run", "approve", "recover", "view", "admin"}
+    assert expected <= set(keys)
     for r in main.ROLE_ORDER:
         row = m["matrix"][r.value]
         assert row["view"] == (r in main.CAN_VIEW) and row["admin"] == (r in main.CAN_ADMIN)
@@ -239,9 +243,9 @@ def test_day_view_has_lanes_cross_links_and_chains(client):
     a = client.post("/demo/run", headers=headers()).json()
     b = client.post("/demo/canary", headers=headers()).json()
     day = client.get("/provenance/day", headers=headers()).json()
-    lanes = [l["task_id"] for l in day["lanes"]]
+    lanes = [lane["task_id"] for lane in day["lanes"]]
     assert a["task_id"] in lanes and b["task_id"] in lanes
-    assert all(l["label"] and l["agents"] for l in day["lanes"])
+    assert all(lane["label"] and lane["agents"] for lane in day["lanes"])
     assert "task lane(s)" in day["reason"]
     for link in day["cross_links"]:
         assert link["from_task"] != link["to_task"]
@@ -262,7 +266,7 @@ def test_cross_links_join_tasks_that_touch_the_same_target(client, start_task, t
     tool_call(t2, "read_file", {"path": "docs/shared.txt"})
     links = client.get("/provenance/day", headers=headers()).json()["cross_links"]
     # one link per task pair and key: the shared document, not a duplicate same_target line
-    same = [l for l in links if l["key"] == "docs/shared.txt"]
+    same = [link for link in links if link["key"] == "docs/shared.txt"]
     assert len(same) == 1 and {same[0]["from_task"], same[0]["to_task"]} == {t1, t2}
 
 
@@ -271,15 +275,16 @@ def test_chains_parsed_from_legacy_reason_without_trace(client):
     from models import ActionEvent, Decision
     audit.log_decision(ActionEvent(task_id="t-old", agent_id="a", user_id="u", tool="send_email", params={},
                                    decision=Decision.CONTAIN,
-                                   reason="Attack chain detected: read_sensitive -> send_external: read then send. Taint x"))
+                                   reason="Attack chain detected: read_sensitive -> send_external: "
+                                          "read then send. Taint x"))
     c = client.get("/chains", headers=headers()).json()
     assert c[0]["rule"] == "read_sensitive -> send_external" and c[0]["task_id"] == "t-old"
 
 
 # ---------- versioned ledger ----------
 def test_v1_rows_still_verify_and_unknown_versions_fail(client, start_task, tool_call):
-    from db import execute, rows
     import audit
+    from db import execute, rows
     tid = start_task()
     tool_call(tid, "read_file", {"path": "docs/a.txt"})
     r = dict(rows("SELECT * FROM events")[0])

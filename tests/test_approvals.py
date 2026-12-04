@@ -61,7 +61,7 @@ def test_deny_logs_block_event_and_does_not_run(client, start_task, tool_call):
     assert body["reason"].startswith("Denied by reviewer-1: not a known partner")
     assert mocks.OUTBOX == []
 
-    new = [e for e in client.get("/audit", headers=headers("Auditor")).json() if e["id"] == body["event_id"]][0]
+    new = next(e for e in client.get("/audit", headers=headers("Auditor")).json() if e["id"] == body["event_id"])
     assert new["decision"] == "BLOCK" and "not a known partner" in new["reason"]
 
 
@@ -154,12 +154,14 @@ def test_forged_approval_for_block_event_is_refused(client, start_task, tool_cal
 def test_init_db_migrates_old_approvals_table(tmp_path, monkeypatch):
     """A database created before expires_at existed gets the column added."""
     import sqlite3
+
     import db
     path = tmp_path / "old.db"
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE approvals (id TEXT PRIMARY KEY, ts REAL, event_id TEXT, task_id TEXT, "
                 "status TEXT DEFAULT 'PENDING', reviewer TEXT, reason TEXT, decided_ts REAL)")
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     monkeypatch.setattr(db, "DB_PATH", str(path))
     db.init_db()
     assert "expires_at" in {r["name"] for r in db.rows("PRAGMA table_info(approvals)")}

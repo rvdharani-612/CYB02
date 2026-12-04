@@ -1,0 +1,4 @@
+/* Tailwind entry point; the output is actionguard/frontend/tailwind.min.css (committed). */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;

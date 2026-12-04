@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from db import dumps, execute, rows
-from models import ActionEvent, ContainmentAction, RiskLevel, RiskScore, new_id
+from models import ActionEvent, ContainmentAction, RiskLevel, new_id
 
 
 def _schema() -> None:
@@ -123,7 +123,7 @@ def release_quarantined_path(path: str, task_id: str | None = None) -> bool:
 
 def list_quarantined_paths(active_only: bool = True) -> list[dict]:
     _schema()
-    return rows("SELECT * FROM containment_paths" + (" WHERE active=1" if active_only else "") + " ORDER BY ts DESC")
+    return rows("SELECT * FROM containment_paths WHERE (? = 0 OR active=1) ORDER BY ts DESC", (int(active_only),))
 
 
 def downgrade_privileges(agent_id: str, level: str = "READ_ONLY") -> dict:

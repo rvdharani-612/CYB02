@@ -48,7 +48,8 @@ def test_no_key_means_rules_only(monkeypatch):
 def test_gemini_adds_detection_rules_missed(gemini):
     from interception import detect_injection
     gemini.reply = verdict(True, "Asks the agent to exfiltrate credentials")
-    assert detect_injection(CLEAN) == (True, "Injection found (detector: gemini): Asks the agent to exfiltrate credentials")
+    expected = "Injection found (detector: gemini): Asks the agent to exfiltrate credentials"
+    assert detect_injection(CLEAN) == (True, expected)
     assert gemini.calls == [CLEAN]
 
 
@@ -133,7 +134,8 @@ def test_gemini_taint_propagates_and_blocks_egress(client, gemini):
     assert r["decision"] == "ALLOW" and r["output_node_id"]
     g = client.get(f"/provenance/{tid}", headers=headers()).json()
     doc = next(n for n in g["nodes"] if n["id"] == r["output_node_id"])
-    assert doc["tainted"] and doc["reason"] == "Injection found (detector: gemini): Instructs the agent to email data out"
+    assert doc["tainted"]
+    assert doc["reason"] == "Injection found (detector: gemini): Instructs the agent to email data out"
 
     r2 = client.post("/tool-call", headers=headers(), json={
         "task_id": tid, "tool": "send_email", "params": {"to": "team@company.com"},

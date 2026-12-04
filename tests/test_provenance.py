@@ -228,13 +228,15 @@ def test_demo_graph_shows_injection_path(client):
 # ---------- migration ----------
 def test_init_db_adds_provenance_tables_to_old_db(tmp_path, monkeypatch):
     import sqlite3
+
     import db
     path = tmp_path / "old.db"
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE events (id TEXT PRIMARY KEY, ts REAL, task_id TEXT, agent_id TEXT, "
                 "user_id TEXT, tool TEXT, params TEXT, inputs TEXT, provenance_ref TEXT, risk_score REAL, "
                 "risk_level TEXT, intent_result TEXT, decision TEXT, reason TEXT, taint INTEGER)")
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     monkeypatch.setattr(db, "DB_PATH", str(path))
     db.init_db()
     tables = {r["name"] for r in db.rows("SELECT name FROM sqlite_master WHERE type='table'")}

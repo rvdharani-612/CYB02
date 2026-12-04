@@ -2,18 +2,22 @@
 """ActionGuard live-demo CLI. Starts nothing: it talks to an already running server.
 
     cd actionguard/backend && uvicorn main:app --port 8002      # terminal 1
-    python3 tests/demo_cli.py                                   # terminal 2
-    python3 tests/demo_cli.py http://localhost:8000 --no-color
+    python3 scripts/demo_cli.py                                   # terminal 2
+    python3 scripts/demo_cli.py http://localhost:8000 --no-color
 
 Runs POST /demo/run, then prints the steps as a table, the /stats summary, and the demo
 task's provenance graph as text edges. Standard library only.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
+from typing import Any
 
 REASON_WIDTH = 90
 
@@ -26,7 +30,9 @@ INTENT_COLOR = {"MATCH": "green", "DRIFT": "yellow", "VIOLATION": "red"}
 
 
 class Painter:
-    def __init__(self, enabled: bool):
+    """Wraps text in ANSI colours when enabled (a TTY without NO_COLOR)."""
+
+    def __init__(self, enabled: bool) -> None:
         self.enabled = enabled
 
     def __call__(self, text: str, *styles: str) -> str:
@@ -36,26 +42,30 @@ class Painter:
         return f"\033[{codes}m{text}\033[0m" if codes else text
 
 
-def truncate(text, width: int = REASON_WIDTH) -> str:
+def truncate(text: object, width: int = REASON_WIDTH) -> str:
+    """Collapse whitespace and cut to ``width`` characters."""
     text = " ".join(str(text or "").split())
     return text if len(text) <= width else text[: width - 3] + "..."
 
 
 # ---------------- HTTP ----------------
 class ApiError(Exception):
-    pass
+    """The server could not be reached or answered with an error."""
 
 
-def call(base: str, method: str, path: str, role: str, user: str):
-    req = urllib.request.Request(base.rstrip("/") + path, method=method,
+def call(base: str, method: str, path: str, role: str, user: str) -> Any:
+    """One JSON request to the ActionGuard API (http/https only)."""
+    if not base.startswith(("http://", "https://")):     # never open file:// or custom schemes
+        raise ApiError(f"Server URL must start with http:// or https:// (got {base!r})")
+    req = urllib.request.Request(base.rstrip("/") + path, method=method,  # noqa: S310 - scheme checked above
                                  headers={"X-Role": role, "X-User-Id": user})
     try:
-        with urllib.request.urlopen(req, timeout=10) as res:
+        with urllib.request.urlopen(req, timeout=10) as res:  # noqa: S310 - http(s) checked above  # nosec B310
             return json.loads(res.read() or b"null")
     except urllib.error.HTTPError as e:
         try:
             detail = json.loads(e.read()).get("detail", e.reason)
-        except Exception:  # noqa: BLE001
+        except Exception:
             detail = e.reason
         raise ApiError(f"{method} {path} -> HTTP {e.code}: {detail}") from None
     except (urllib.error.URLError, OSError) as e:
@@ -64,7 +74,7 @@ def call(base: str, method: str, path: str, role: str, user: str):
 
 
 # ---------------- rendering ----------------
-def step_rows(steps: list[dict]) -> list[list[str]]:
+def step_rows(steps: list[dict[str, Any]]) -> list[list[str]]:
     rows = []
     for i, s in enumerate(steps, 1):
         params = s.get("params") or {}
@@ -78,15 +88,15 @@ def step_rows(steps: list[dict]) -> list[list[str]]:
     return rows
 
 
-def render_table(steps: list[dict], paint: Painter) -> str:
+def render_table(steps: list[dict[str, Any]], paint: Painter) -> str:
     headers = ["step", "tool", "decision", "intent", "risk", "reason"]
     rows = step_rows(steps)
     widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
     widths[-1] = min(widths[-1], REASON_WIDTH)
 
-    def line(cells, colors=None):
+    def line(cells: Sequence[str], colors: Sequence[tuple[str, ...]] | None = None) -> str:
         out = []
-        for i, (cell, w) in enumerate(zip(cells, widths)):
+        for i, (cell, w) in enumerate(zip(cells, widths, strict=False)):
             padded = cell.ljust(w)
             out.append(paint(padded, *colors[i]) if colors and colors[i] else padded)
         return " | ".join(out).rstrip()
@@ -100,7 +110,7 @@ def render_table(steps: list[dict], paint: Painter) -> str:
     return "\n".join(lines)
 
 
-def render_stats(stats: dict, paint: Painter) -> str:
+def render_stats(stats: dict[str, Any], paint: Painter) -> str:
     by_dec = "  ".join(paint(f"{k} {v}", DECISION_COLOR.get(k, "")) for k, v in stats["by_decision"].items() if v)
     lat = stats["latency_ms"]
     latency = (f"avg {lat['avg']:.1f} ms, p95 {lat['p95']:.1f} ms ({lat['samples']} decisions)"
@@ -113,7 +123,7 @@ def render_stats(stats: dict, paint: Painter) -> str:
     ])
 
 
-def node_text(n: dict, paint: Painter) -> str:
+def node_text(n: dict[str, Any], paint: Painter) -> str:
     label = truncate(n["label"], 48)
     text = f"[{n['type']}] {label}"
     if n.get("decision"):
@@ -121,7 +131,7 @@ def node_text(n: dict, paint: Painter) -> str:
     return text + (" " + paint("TAINTED", "red", "bold") if n.get("tainted") else "")
 
 
-def render_graph(graph: dict, paint: Painter) -> str:
+def render_graph(graph: dict[str, Any], paint: Painter) -> str:
     nodes = {n["id"]: n for n in graph["nodes"]}
     lines = [f"  {node_text(nodes[e['from_id']], paint)}\n"
              f"      --{paint(e['relation'], 'blue')}--> {node_text(nodes[e['to_id']], paint)}"
@@ -129,7 +139,8 @@ def render_graph(graph: dict, paint: Painter) -> str:
     return "\n".join(lines) or "  (no edges)"
 
 
-def main(argv=None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the demo and print the table, stats and graph; returns the exit code."""
     ap = argparse.ArgumentParser(description="Run the ActionGuard demo against a running server.")
     ap.add_argument("base_url", nargs="?", default="http://localhost:8002")
     ap.add_argument("--role", default="Operator")
@@ -138,7 +149,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     paint = Painter(not args.no_color and "NO_COLOR" not in os.environ and sys.stdout.isatty())
 
-    def api(method, path):
+    def api(method: str, path: str) -> Any:
         return call(args.base_url, method, path, args.role, args.user)
 
     try:

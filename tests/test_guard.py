@@ -106,7 +106,8 @@ def test_fast_enough_module_is_not_timed_out(monkeypatch, client, start_task):
 
 
 def test_containment_failure_keeps_contain_decision(monkeypatch, client, start_task):
-    import canary, containment
+    import canary
+    import containment
     monkeypatch.setattr(canary, "check", lambda e: (True, "can_test", "Canary 'can_test' touched"))
     monkeypatch.setattr(containment, "contain", _raise)
     body, _ = _post(client, start_task())
@@ -135,7 +136,8 @@ def test_authorize_operation_fails_closed(monkeypatch, client, start_task, broke
 @pytest.mark.parametrize("tool,params", [("http_get", {"url": "https://example.com"}),
                                          ("send_email", {"to": "team@company.com"})])
 def test_contained_agent_cannot_make_outbound_calls(monkeypatch, client, start_task, tool, params):
-    import containment, mocks
+    import containment
+    import mocks
     _contain_agent_1()
     # Even if M3's READ_ONLY rules allowed the call, the guard still blocks egress.
     monkeypatch.setattr(containment, "authorize_operation", lambda *a, **k: (True, "allowed by M3"))
@@ -238,20 +240,33 @@ def test_stats_requires_known_role(client):
 @pytest.mark.parametrize("values,expected", [([5.0], 5.0), ([1.0, 2.0], 2.0),
                                              ([float(i) for i in range(1, 101)], 95.0),
                                              ([float(i) for i in range(1, 21)], 19.0)])
-def test_p95_nearest_rank(main, values, expected):
-    assert main._p95(values) == expected
+def test_p95_nearest_rank(client, values, expected):
+    """/stats computes the nearest-rank p95 in SQL (one aggregate query); same cases as before."""
+    import random
+
+    import db
+    shuffled = values[:]
+    random.shuffle(shuffled)            # insertion order must not matter
+    for i, v in enumerate(shuffled):
+        db.execute("INSERT INTO events (id, ts, decision, latency_ms, taint) VALUES (?,?,?,?,0)",
+                   (f"evt_p95_{i}", float(i), "ALLOW", v))
+    lat = client.get("/stats", headers={"X-Role": "Auditor"}).json()["latency_ms"]
+    assert lat["p95"] == expected and lat["samples"] == len(values)
 
 
 def test_events_latency_column_migrated(tmp_path, monkeypatch):
     import sqlite3
-    import audit, db
+
+    import audit
+    import db
     from models import ActionEvent
     path = tmp_path / "old.db"
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE events (id TEXT PRIMARY KEY, ts REAL, task_id TEXT, agent_id TEXT, "
                 "user_id TEXT, tool TEXT, params TEXT, inputs TEXT, provenance_ref TEXT, risk_score REAL, "
                 "risk_level TEXT, intent_result TEXT, decision TEXT, reason TEXT, taint INTEGER)")
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     monkeypatch.setattr(db, "DB_PATH", str(path))
     db.init_db()
     audit.log_decision(ActionEvent(agent_id="a", user_id="u", tool="read_file", reason="x", latency_ms=1.5))
@@ -292,3 +307,11 @@ def test_stats_ignore_unevaluated_intent(client, start_task):
     _post(client, start_task(), tool="http_get", params={"url": "https://example.com"})
     s = client.get("/stats", headers=headers()).json()
     assert s["by_decision"]["BLOCK"] == 1 and sum(s["by_intent_result"].values()) == 0
+
+
+def test_stats_sql_covers_every_enum_value(main):
+    """STATS_SQL is a literal (no SQL built at runtime); it must list every enum value."""
+    from models import Decision, IntentResult, RiskLevel
+    for col, enum in (("decision", Decision), ("risk_level", RiskLevel), ("intent_result", IntentResult)):
+        for v in enum:
+            assert f'"{col}:{v.value}"' in main.STATS_SQL
